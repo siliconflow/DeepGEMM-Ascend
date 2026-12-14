@@ -40,6 +40,8 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.activation = activation
+        self.num_ai_cores = _C.get_num_sms()
+        self.num_vec_cores = _C.get_num_vec_cores()
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -53,6 +55,10 @@ class SymmBuffer:
             dist.barrier(group)
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
+            assert (base.num_ai_cores, base.num_vec_cores) == (self.num_ai_cores, self.num_vec_cores), (
+                f'Cannot reuse SymmBuffer across core topologies '
+                f'({base.num_ai_cores}/{base.num_vec_cores} vs {self.num_ai_cores}/{self.num_vec_cores})'
+            )
             assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
             # Shared scratch must be used in order, with inputs refilled for each layout
             self.buffer = base.buffer

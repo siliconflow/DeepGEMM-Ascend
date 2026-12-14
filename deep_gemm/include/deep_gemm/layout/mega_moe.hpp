@@ -53,6 +53,7 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    uint32_t num_ai_cores = kNumAICores;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -71,6 +72,10 @@ struct Config {
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
+
+    // Core topology helpers derived from registered num_ai_cores
+    constexpr __aicore__ uint32_t get_num_aivs() const { return 2 * num_ai_cores; }
+    constexpr __aicore__ uint32_t get_num_ai_cores_per_domain() const { return num_ai_cores / kNumLocalityDomains; }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -96,7 +101,7 @@ struct Config {
 
     constexpr __aicore__ uint32_t get_num_ring_blocks() const {
         // Linear2 head, block-boundary rounding and one extra Linear1 wave of lookahead
-        const uint32_t num_compute_blocks = 1 + ceil_div(kNumAICores, hidden / BLOCK_N) + ceil_div(3 * kNumAICores, intermediate_hidden / (BLOCK_N / 2));
+        const uint32_t num_compute_blocks = 1 + ceil_div(num_ai_cores, hidden / BLOCK_N) + ceil_div(3 * num_ai_cores, intermediate_hidden / (BLOCK_N / 2));
         // Keep a filling batch and a completion-pending batch beyond the compute window
         const uint32_t num_ring_blocks = aligned(num_compute_blocks + 2 * kNumCompletionMBlocks, kNumCompletionMBlocks);
         return get_num_max_m_blocks() < num_ring_blocks ? static_cast<uint32_t>(get_num_max_m_blocks()) : num_ring_blocks;
@@ -214,8 +219,8 @@ public:
         Buffer<uint8_t, kL2SectorBytes> metadata_ready;
     } progress{
         .blocks = {next_offset, static_cast<uint64_t>(kNumProgressStages) * num_max_progress_blocks * kNumProgressShards},
-        .num_issued_gemms = {next_offset, kNumAICores},
-        .metadata_ready = {next_offset, kNumAICores},
+        .num_issued_gemms = {next_offset, config.num_ai_cores},
+        .metadata_ready = {next_offset, config.num_ai_cores},
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
