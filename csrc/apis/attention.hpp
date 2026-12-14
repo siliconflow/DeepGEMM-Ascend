@@ -74,8 +74,8 @@ static torch::Tensor get_sparse_mqa_logits_metadata(
     const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(sparse_kv_block_indices.device()));
     launch_sparse_mqa_logits_metadata(
         layout, num_kv_tokens,
-        sparse_kv_block_indices.data_ptr(), cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(),
-        metadata.data_ptr());
+        raw_data_ptr(sparse_kv_block_indices), raw_data_ptr(cu_seq_len_k_start), raw_data_ptr(cu_seq_len_k_end),
+        raw_data_ptr(metadata));
     return metadata;
 }
 
@@ -111,9 +111,9 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     const uint64_t range_costs_offset = align(num_q_tokens * sizeof(QBlockStats), kMetadataAlignmentBytes);
     auto scratch = torch::empty({static_cast<int64_t>(range_costs_offset + align(num_vec_cores * sizeof(uint64_t), kMetadataAlignmentBytes))}, options);
     // Scratch is allocated and consumed on the current stream; only metadata survives prepare.
-    launch_paged_sparse_mqa_metadata(layout, sparse_kv_block_indices.data_ptr(), context_lens.data_ptr(),
-        indices.data_ptr(), block_table.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(), scratch.data_ptr(),
-        runtime->get_dry_run() ? nullptr : scratch.data_ptr<uint8_t>() + range_costs_offset, block_table.stride(0));
+    launch_paged_sparse_mqa_metadata(layout, raw_data_ptr(sparse_kv_block_indices), raw_data_ptr(context_lens),
+        raw_data_ptr(indices), raw_data_ptr(block_table), raw_data_ptr<uint8_t>(metadata), raw_data_ptr(scratch),
+        runtime->get_dry_run() or scratch.is_meta() ? nullptr : scratch.data_ptr<uint8_t>() + range_costs_offset, block_table.stride(0));
     return metadata;
 }
 
@@ -168,8 +168,8 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
     // FIRST/REUSE is host-owned; the storage itself carries no device-visible phase.
     const auto launch = [&](bool first) {
         launch_paged_sparse_mqa_logits(layout, first, num_heads, weights.stride(0), logits_stride,
-            raw_kv.stride(0), q_data.data_ptr(), sf_q.data_ptr(), raw_kv.data_ptr(), weights.data_ptr(),
-            logits.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>());
+            raw_kv.stride(0), raw_data_ptr(q_data), raw_data_ptr(sf_q), raw_data_ptr(raw_kv), raw_data_ptr(weights),
+            raw_data_ptr(logits), raw_data_ptr<uint8_t>(metadata));
     };
     launch(is_first);
     if (runtime->get_dry_run())
@@ -222,8 +222,8 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q_data.device()));
     launch_sparse_mqa_logits(
         num_q_tokens, num_heads, weights.stride(0), logits_stride,
-        q_data.data_ptr(), kv_data.data_ptr(), kv_sf.data_ptr(), sf_q.data_ptr(),
-        weights.data_ptr(), logits.data_ptr(), metadata.data_ptr(), num_kv_tokens,
+        raw_data_ptr(q_data), raw_data_ptr(kv_data), raw_data_ptr(kv_sf), raw_data_ptr(sf_q),
+        raw_data_ptr(weights), raw_data_ptr(logits), raw_data_ptr(metadata), num_kv_tokens,
         sparse_block_kv, is_fp4);
     return logits;
 }
@@ -303,9 +303,9 @@ static torch::Tensor fp8_fp4_mqa_logits(
     auto logits = torch::empty_strided({num_q_tokens, max_seqlen_k}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
 
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
-                                 q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
-                                 weights.data_ptr(), logits.data_ptr(), cu_seq_len_k_start.data_ptr(),
-                                 cu_seq_len_k_end.data_ptr());
+                                 raw_data_ptr(q_data), raw_data_ptr(kv_data), raw_data_ptr(sf_q_packed), raw_data_ptr(sf_kv_packed),
+                                 raw_data_ptr(weights), raw_data_ptr(logits), raw_data_ptr(cu_seq_len_k_start),
+                                 raw_data_ptr(cu_seq_len_k_end));
     return logits;
 }
 
@@ -326,7 +326,7 @@ static torch::Tensor get_paged_mqa_logits_metadata(
     const uint32_t num_cores = runtime->get_num_sms();
     auto metadata = torch::empty({num_cores + 1, 2}, context_lens.options());
     launch_paged_mqa_logits_metadata(num_q_tokens, SPLIT_KV, num_cores,
-                                    context_lens.data_ptr(), indices.data_ptr(), metadata.data_ptr());
+                                    raw_data_ptr(context_lens), raw_data_ptr(indices), raw_data_ptr(metadata));
     return metadata;
 }
 
@@ -404,10 +404,10 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
-                                       static_cast<uint64_t>(fused_kv_cache.stride(0)), q_data.data_ptr(),
-                                       sf_q_view.data_ptr(), fused_kv_cache.data_ptr(), weights.data_ptr(),
-                                       logits.data_ptr(), context_lens.data_ptr(), block_table.data_ptr(),
-                                       indices.data_ptr(), schedule_meta.data_ptr());
+                                       static_cast<uint64_t>(fused_kv_cache.stride(0)), raw_data_ptr(q_data),
+                                       raw_data_ptr(sf_q_view), raw_data_ptr(fused_kv_cache), raw_data_ptr(weights),
+                                       raw_data_ptr(logits), raw_data_ptr(context_lens), raw_data_ptr(block_table),
+                                       raw_data_ptr(indices), raw_data_ptr(schedule_meta));
     return logits;
 }
 
