@@ -10,7 +10,7 @@ namespace deep_gemm {
 // (per-column ranking + partial traffic) over the gate waves.
 static double get_mega_gate_cost(const GemmDesc& d, const GemmConfig& c, uint32_t num_topk, uint32_t num_shared_experts,
                                  bool simple_routing, uint32_t num_fixed_rows) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const auto dtype = get_gemm_dtype(d);
     const uint32_t num_k_splits = d.num_groups;
     const uint32_t num_m_blocks = ceil_div(d.m, c.block_m), num_n_blocks = ceil_div(d.n, c.block_n);
@@ -62,7 +62,7 @@ static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t
     d.outer_stride_a = d.outer_stride_b = k;
     d.gemm_type = GemmType::Batched;
     d.epilogue_class = std::make_shared<IdentityEpilogue>();
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const auto dtype = get_gemm_dtype(d);
     const uint32_t min_block_k = hw.l1_to_l0_bytes_per_cycle / sizeof(uint16_t);
     // The fitter permits two MAD tiles along one MN axis, with two L0 operand buffers.

@@ -366,29 +366,37 @@ struct PrepareCursor {
 // Locate the original prepare segment containing this AIV's target cost; scan its QBlock stats next.
 template <uint32_t kNumAICores>
 __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volatile uint64_t* ub_range_costs, uint32_t aiv_idx) {
+    static_assert(kNumAICores >= 1 && kNumAICores <= kMaxSupportedAICores);
+    constexpr uint32_t kNumRanges = 2 * kNumAICores;
+    constexpr uint32_t kNumBatches = (kNumRanges + 31) / 32;
     const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / 2;
-    uint64_t lane_costs[2], cost_prefixes[2];
+    uint64_t lane_costs[kNumBatches], cost_prefixes[kNumBatches];
+    uint64_t carry = 0;
     #pragma unroll
-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
-        lane_costs[batch_idx] = lane_idx + batch_idx * 32 < 2 * kNumAICores ? ub_range_costs[lane_idx + batch_idx * 32] : 0;
-        cost_prefixes[batch_idx] = warp_prefix_sum(lane_costs[batch_idx], lane_idx);
+    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
+        const uint32_t range_idx = lane_idx + batch_idx * 32;
+        lane_costs[batch_idx] = range_idx < kNumRanges ? ub_range_costs[range_idx] : 0;
+        cost_prefixes[batch_idx] = warp_prefix_sum(lane_costs[batch_idx], lane_idx) + carry;
+        carry = asc_shfl(cost_prefixes[batch_idx], 31);
     }
-    cost_prefixes[1] += asc_shfl(cost_prefixes[0], 31);
-    const uint64_t total_cost = asc_shfl(cost_prefixes[1], 31);
+    const uint64_t total_cost = carry;
     const uint64_t search_cost = (total_cost * core_idx + kNumAICores - 1) / kNumAICores;
     auto ub_cursor = reinterpret_cast<__ubuf__ volatile PrepareCursor*>(ub_range_costs);
     if (lane_idx == 0) {
         ub_cursor->total_cost = total_cost;
         if (search_cost >= total_cost) {
             ub_cursor->cost_prefix = total_cost;
-            ub_cursor->prepare_idx = 2 * kNumAICores;
+            ub_cursor->prepare_idx = kNumRanges;
         }
     }
     #pragma unroll
-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
-        if (cost_prefixes[batch_idx] - lane_costs[batch_idx] <= search_cost && search_cost < cost_prefixes[batch_idx]) {
+    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
+        const uint32_t range_idx = lane_idx + batch_idx * 32;
+        if (range_idx < kNumRanges &&
+            cost_prefixes[batch_idx] - lane_costs[batch_idx] <= search_cost &&
+            search_cost < cost_prefixes[batch_idx]) {
             ub_cursor->cost_prefix = cost_prefixes[batch_idx] - lane_costs[batch_idx];
-            ub_cursor->prepare_idx = lane_idx + batch_idx * 32;
+            ub_cursor->prepare_idx = range_idx;
         }
     }
 }
@@ -527,8 +535,9 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
 ) {
     asc_init();
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
-    static_assert(kNumMaxSparseBlocks <= kRowCapacity && kNumAIVs <= 64);
-    static_assert(kNumAIVs * sizeof(uint64_t) <= kMetadataAlignmentBytes);
+    static_assert(kNumMaxSparseBlocks <= kRowCapacity && kNumAIVs > 0 && kNumAIVs <= kMaxSupportedAIVs && kNumAIVs % 2 == 0);
+    static_assert(kNumAIVs * sizeof(uint64_t) <= aligned(kMaxSupportedAIVs * sizeof(uint64_t), kMetadataAlignmentBytes));
+    static_assert(kNumAIVs * sizeof(uint64_t) <= (24 * kRowCapacity + 256) * sizeof(uint32_t));
     static_assert((24 * kRowCapacity + 256) * sizeof(uint32_t) + sizeof(LocalHeader) + 1024 <= kSparseUBBytes);
     __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
     auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
