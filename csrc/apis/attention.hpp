@@ -92,7 +92,8 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     const bool is_fp4 = qk_dtype == kPackedFP4;
     DJ_HOST_ASSERT(page_kv == 64 or page_kv == 128);
     DJ_HOST_ASSERT(num_max_sparse_blocks % (page_kv / sparse_block_kv) == 0);
-    const uint32_t num_ai_cores = runtime->get_num_sms();
+    const uint32_t num_ai_cores = static_cast<uint32_t>(runtime->get_num_sms());
+    const uint32_t num_vec_cores = static_cast<uint32_t>(runtime->get_num_vec_cores());
     DJ_HOST_ASSERT(context_lens.dim() == 1 and context_lens.numel() == num_q_tokens and
                    context_lens.scalar_type() == torch::kInt and context_lens.is_contiguous());
     DJ_HOST_ASSERT(indices.dim() == 1 and indices.numel() == num_q_tokens and
@@ -103,11 +104,12 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     DJ_HOST_ASSERT(context_lens.device() == sparse_kv_block_indices.device() and
                    block_table.device() == sparse_kv_block_indices.device() and indices.device() == sparse_kv_block_indices.device());
     const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(sparse_kv_block_indices.device()));
-    const PagedSparseMQALayout layout(num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_ai_cores, is_fp4);
+    const PagedSparseMQALayout layout(num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv,
+                                      num_ai_cores, num_vec_cores, is_fp4);
     const auto options = sparse_kv_block_indices.options().dtype(torch::kByte);
     auto metadata = torch::empty({static_cast<int64_t>(layout.size_bytes)}, options);
     const uint64_t range_costs_offset = align(num_q_tokens * sizeof(QBlockStats), kMetadataAlignmentBytes);
-    auto scratch = torch::empty({static_cast<int64_t>(range_costs_offset + align(2 * num_ai_cores * sizeof(uint64_t), kMetadataAlignmentBytes))}, options);
+    auto scratch = torch::empty({static_cast<int64_t>(range_costs_offset + align(num_vec_cores * sizeof(uint64_t), kMetadataAlignmentBytes))}, options);
     // Scratch is allocated and consumed on the current stream; only metadata survives prepare.
     launch_paged_sparse_mqa_metadata(layout, sparse_kv_block_indices.data_ptr(), context_lens.data_ptr(),
         indices.data_ptr(), block_table.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(), scratch.data_ptr(),
@@ -153,7 +155,8 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
 
     const PagedSparseMQALayout layout(
         num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv,
-        static_cast<uint32_t>(runtime->get_num_sms()), is_fp4);
+        static_cast<uint32_t>(runtime->get_num_sms()),
+        static_cast<uint32_t>(runtime->get_num_vec_cores()), is_fp4);
     DJ_HOST_ASSERT(metadata.device() == q_data.device() and metadata.scalar_type() == torch::kByte and
                    metadata.dim() == 1 and metadata.is_contiguous() and
                    metadata.numel() == static_cast<int64_t>(layout.size_bytes),

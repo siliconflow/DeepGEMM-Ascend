@@ -162,14 +162,14 @@ static std::optional<GemmDesc> get_gemm_desc(
         estimated_k = k / g;
     }
     return GemmDesc {
-        .a_ptr = a.data_ptr(),
-        .b_ptr = b.data_ptr(),
-        .d_ptr = d.data_ptr(),
+        .a_ptr = raw_data_ptr(a),
+        .b_ptr = raw_data_ptr(b),
+        .d_ptr = raw_data_ptr(d),
         .a_dtype = a.scalar_type(),
         .b_dtype = b.scalar_type(),
         .d_dtype = cd.scalar_type(),
-        .sfa_ptr = sfa.has_value() ? sfa->data_ptr() : nullptr,
-        .sfb_ptr = sfb.has_value() ? sfb->data_ptr() : nullptr,
+        .sfa_ptr = sfa.has_value() ? raw_data_ptr(*sfa) : nullptr,
+        .sfb_ptr = sfb.has_value() ? raw_data_ptr(*sfb) : nullptr,
         .m = m,
         .n = n,
         .k = k,
@@ -181,7 +181,7 @@ static std::optional<GemmDesc> get_gemm_desc(
         .epilogue_class = std::move(epilogue_class),
         .compiled_dims = compiled_dims,
         .gemm_type = gemm_type,
-        .grouped_layout = grouped_layout.has_value() ? grouped_layout->data_ptr() : nullptr,
+        .grouped_layout = grouped_layout.has_value() ? raw_data_ptr(*grouped_layout) : nullptr,
         .num_groups = g,
         .expected_m = expected_m.value_or(estimated_m),
         .expected_k = expected_k.value_or(estimated_k),

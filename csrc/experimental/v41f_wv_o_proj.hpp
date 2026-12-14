@@ -8,15 +8,29 @@
 
 namespace deep_gemm::experimental {
 
+static bool is_supported_wv_o_proj() {
+    constexpr uint32_t kNumGroups = 8, kWvOutputDim = 1024, kWvTileN = 256;
+    constexpr uint32_t kKernelAICBlocks = kNumGroups * (kWvOutputDim / kWvTileN);
+    constexpr uint32_t kKernelAIVSubBlocks = kNumSubAIVsPerAIC * kKernelAICBlocks;
+    return runtime->get_num_sms() >= static_cast<int>(kKernelAICBlocks) and
+           runtime->get_num_vec_cores() >= static_cast<int>(kKernelAIVSubBlocks);
+}
+
 static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
                            const std::pair<torch::Tensor, torch::Tensor>& wv_weight,
                            const std::pair<torch::Tensor, torch::Tensor>& o_weight,
                            const torch::Tensor& y) {
     // Validate device placement and problem dimensions
-    constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
+    constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024, kWvTileN = 256;
     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    constexpr uint32_t kKernelAICBlocks = kNumGroups * (kWvOutputDim / kWvTileN);
+    constexpr uint32_t kKernelAIVSubBlocks = kNumSubAIVsPerAIC * kKernelAICBlocks;
+    static_assert(kKernelAICBlocks % kNumArgCopies == 0);
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= static_cast<int>(kKernelAICBlocks) and
+                   runtime->get_num_vec_cores() >= static_cast<int>(kKernelAIVSubBlocks),
+                   "v41f_wv_o_proj requires at least {} AIC and {} AIV cores, got {} AIC and {} AIV",
+                   kKernelAICBlocks, kKernelAIVSubBlocks, runtime->get_num_sms(), runtime->get_num_vec_cores());
     DJ_HOST_ASSERT(x.first.size(0) > 0);
     const int64_t m = x.first.size(0);
     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
@@ -38,7 +52,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     DJ_HOST_ASSERT(o_weight.second.sizes() == at::IntArrayRef({kHidden, kMidSFK}) and
                    o_weight.second.strides() == at::IntArrayRef({1, kHidden}));
     DJ_HOST_ASSERT(y.sizes() == at::IntArrayRef({m, kHidden}));
-    DJ_HOST_ASSERT(reinterpret_cast<uintptr_t>(y.data_ptr()) % 32 == 0);
+    DJ_HOST_ASSERT((runtime->get_dry_run() and y.is_meta()) or reinterpret_cast<uintptr_t>(y.data_ptr()) % 32 == 0);
 
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
@@ -57,7 +71,7 @@ static void __instantiate() {{
     const auto kernel = jit->compile("v41f_wv_o_proj", code);
     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
-    launch_replicated(kernel, {.num_blocks = kNumAICores}, WvOProjArgs{
+    launch_replicated(kernel, {.num_blocks = kKernelAICBlocks}, WvOProjArgs{
         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
         .wv = wv_weight.first.data_ptr(), .wv_sf = wv_weight.second.data_ptr(),
         .o = o_weight.first.data_ptr(), .mid = mid.data_ptr(), .mid_sf = mid_sf.data_ptr(),

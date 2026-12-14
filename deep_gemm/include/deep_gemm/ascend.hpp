@@ -20,7 +20,7 @@ __aicore__ __forceinline__ const T& get_replicated_args() {
     static_assert(sizeof(T) <= kArgCopyStrideBytes and alignof(T) <= kArgCopyStrideBytes and
                   kNumArgCopies > 0 and (kNumArgCopies & (kNumArgCopies - 1)) == 0);
     uint32_t idx = asc_get_block_idx();
-    if DG_IS_AIV { idx = kNumAICores + idx * 2 + asc_get_sub_block_id(); }
+    if DG_IS_AIV { idx = idx * kNumSubAIVsPerAIC + asc_get_sub_block_id(); }
     return *reinterpret_cast<const T*>(
         static_cast<uintptr_t>(get_para_base()) + (idx & (kNumArgCopies - 1)) * kArgCopyStrideBytes);
 }

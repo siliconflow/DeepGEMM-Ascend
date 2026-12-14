@@ -49,7 +49,7 @@ struct HWDesc {
 
 };
 
-static constexpr HWDesc get_hw_desc() {
+static constexpr HWDesc get_hw_desc(int num_ai_cores = static_cast<int>(kNumAICores)) {
     // Ascend 950: effective chip rates and CANN's per-core UB -> L1 rate.
     return {
         .gm_bw_gbps=3500, .l2_bw_gbps=4500,
@@ -64,7 +64,7 @@ static constexpr HWDesc get_hw_desc() {
         .ub_bank_bytes=32,
         .l1_bank_bytes=32,
         .num_pipe_events=kNumPipeEvents, .num_intra_block_events=16,
-        .num_ai_cores=32,
+        .num_ai_cores=num_ai_cores > 0 ? num_ai_cores : static_cast<int>(kNumAICores),
         .l2_size_bytes=128 * 1024 * 1024,
         .l2_sector_bytes=kL2SectorBytes, .sf_elements_per_pair=64, .fractal_row_bytes=32,
     };
@@ -96,7 +96,7 @@ static constexpr bool can_stochastic_round_fp8(const HWDesc& hw, int mad_m, int 
 }
 
 static std::optional<GemmConfig> make_gemm_candidate(const GemmDesc& d, const GemmDtype& dtype, int block_m, int block_n, int block_k) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     GemmConfig c{};
     c.block_m = block_m;
     c.block_n = block_n;
@@ -218,7 +218,7 @@ struct GemmComputeCost {
 
 static GemmComputeCost get_gemm_compute_cost(const GemmDesc& d, const GemmDtype& dtype, int block_m, int block_n) {
     constexpr int kBlockSwizzleM = 4;
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const int m = d.m, n = d.n;
     const int64_t k = is_k_grouped(d.gemm_type) ? d.expected_k : d.k;
     const int num_m_blocks = ceil_div(m, block_m);
@@ -264,7 +264,7 @@ static GemmComputeCost get_gemm_compute_cost(const GemmDesc& d, const GemmDtype&
 
 static auto get_gemm_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmConfig& c, const GemmComputeCost& compute_cost, int64_t best_cost = std::numeric_limits<int64_t>::max()) {
     constexpr int kBlockSwizzleM = 4;
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     // Single-M scheduling keeps actual extents and traffic; no scalar-cycle discount is modeled.
     const int m = d.m, n = d.n;
     const int64_t k = is_k_grouped(d.gemm_type) ? d.expected_k : d.k;
@@ -323,7 +323,7 @@ static auto get_gemm_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmC
     // Derive the total cold GM loads for A/B and SF of all blocks
     auto [total_gm_a_bytes, total_gm_b_bytes] = [&](){
         const int block_swizzle_m = std::min(num_m_blocks, kBlockSwizzleM);
-        const int block_swizzle_n = std::min(num_n_blocks, hw.num_ai_cores / block_swizzle_m);
+        const int block_swizzle_n = std::min(num_n_blocks, std::max(1, hw.num_ai_cores / block_swizzle_m));
         const int64_t l2_block_swizzle_a_bytes = std::min(m, block_swizzle_m * block_m) * l2_a_row_bytes;
         const int64_t l2_block_swizzle_b_bytes = std::min(n, block_swizzle_n * block_n) * l2_b_row_bytes;
 
@@ -481,7 +481,7 @@ static auto get_gemm_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmC
 }
 
 static int64_t get_gemm_output_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmConfig& c) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const int num_batches = is_batched(d.gemm_type) || is_k_grouped(d.gemm_type) ? d.num_groups : 1;
     const int64_t num_waves = ceil_div(static_cast<int64_t>(ceil_div(d.m, c.block_m)) * ceil_div(d.n, c.block_n) * num_batches, d.num_cores);
     const int64_t num_values = int64_t(std::min(d.m, c.block_m)) * std::min(d.n, c.block_n);
@@ -515,7 +515,7 @@ static int64_t get_gemm_output_cost(const GemmDesc& d, const GemmDtype& dtype, c
 }
 
 static int64_t get_gemm_refinement_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmConfig& c) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     int64_t cost = get_gemm_cost(d, dtype, c);
     if (dtype.elem_bits == 16 && d.m < c.block_m) {
         constexpr int kGmLoadIssueCycles = 64;  // Resident-A source calibration, separate from transfer bytes.
@@ -540,7 +540,7 @@ static int64_t get_gemm_refinement_cost(const GemmDesc& d, const GemmDtype& dtyp
 }
 
 static bool can_direct_store(const GemmDesc& d, const GemmDtype& dtype, const GemmConfig& c) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const auto stride_d = d.outer_stride_d ? d.outer_stride_d : d.n;
     const int align_m = is_mn_major(d.major_a) ? hw.get_mad_alignment_k(dtype.elem_bits) : 1;
     const int align_n = is_mn_major(d.major_b) ? hw.get_mad_alignment_k(dtype.elem_bits) : FRAC_MN;
@@ -554,7 +554,7 @@ static bool can_direct_store(const GemmDesc& d, const GemmDtype& dtype, const Ge
 }
 
 static GemmConfig refine_gemm_pipeline(const GemmDesc& d, const GemmDtype& dtype, GemmConfig config) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const int num_m_blocks = ceil_div(d.m, config.block_m), num_n_blocks = ceil_div(d.n, config.block_n);
     const int num_waves = ceil_div(num_m_blocks * num_n_blocks, d.num_cores);
     if (can_direct_store(d, dtype, config)) {
@@ -595,7 +595,7 @@ static GemmConfig refine_gemm_pipeline(const GemmDesc& d, const GemmDtype& dtype
 }
 
 static int64_t get_gemm_k_cost(const GemmDesc& d, const GemmDtype& dtype, const GemmConfig& c) {
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const int64_t num_waves = ceil_div(int64_t(ceil_div(d.m, c.block_m)) * ceil_div(d.n, c.block_n), d.num_cores);
     const int64_t mad_cycles = ceil_div(2 * int64_t(c.mad_m) * c.mad_n * c.mad_k, hw.get_mad_flops_per_cycle(dtype.elem_bits));
     const int64_t load_cycles = ceil_div(int64_t(c.mad_m + c.mad_n) * c.mad_k * dtype.elem_bits, 8 * hw.l1_to_l0_bytes_per_cycle)
@@ -613,7 +613,7 @@ static int64_t get_gemm_k_cost(const GemmDesc& d, const GemmDtype& dtype, const 
 static GemmConfig select_gemm_config(const GemmDesc& d) {
     // TODO: add a memorization cache for the selected config
 
-    const auto hw = get_hw_desc();
+    const auto hw = get_hw_desc(d.num_cores);
     const auto dtype = get_gemm_dtype(d);
     const int k = is_k_grouped(d.gemm_type) ? d.num_groups * d.expected_k : d.k;
     const int64_t compute_k = is_k_grouped(d.gemm_type) ? d.expected_k : d.k;
