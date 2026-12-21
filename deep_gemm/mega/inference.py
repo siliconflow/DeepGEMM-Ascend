@@ -69,6 +69,20 @@ class SymmBuffer:
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
 
+    def init_urma(self) -> None:
+        """Collectively initialize URMA combine queues before forward or ACLGraph capture."""
+        assert self.handle is not None
+        self.handle.init_urma()
+
+    def release_urma(self) -> None:
+        """Synchronize device, run embedded HCCL barrier, and destroy URMA queues."""
+        assert self.handle is not None
+        self.handle.release_urma()
+
+    def has_urma(self) -> bool:
+        assert self.handle is not None
+        return bool(self.handle.has_urma())
+
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
         self.handle = None
@@ -178,7 +192,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     use_urma_combine: bool = False) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -198,5 +213,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency
+        rms_weight, rms_eps, low_latency,
+        use_urma_combine
     )
