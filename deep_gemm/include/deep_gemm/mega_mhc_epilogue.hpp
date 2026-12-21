@@ -105,7 +105,7 @@ struct NormQuantEpilogue {
             const uint32_t h_idx = fixed_h ? aiv_idx % kNumHBlocks * BLOCK_H : 0;
             asc_lock(PIPE_MTE2, kRMSNormWeightBufOffset);
             copy_gm_to_ub(ub_rmsnorm_weight.ptr() + h_idx, gm_rmsnorm_weight.ptr() + h_idx, 1, num_weight_elems,
-                          num_weight_elems * sizeof(bfloat16_t), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                          num_weight_elems * sizeof(bfloat16_t), asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             asc_unlock(PIPE_MTE2, kRMSNormWeightBufOffset);
         }
         num_ready_tasks = min(num_ready_tasks + num_m_blocks * kNumTasksPerMBlock, num_tasks);
@@ -226,8 +226,11 @@ struct NormQuantEpilogue {
                     ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
                 asc_unlock(PIPE_V, kBlockYBF16StoreBufId);
                 asc_lock(PIPE_MTE3, kBlockYBF16StoreBufId);
+                const auto y_bf16_split_ctrl = shape_m > 1024
+                    ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+                    : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
                 copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
-                              SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                              SHAPE_H * sizeof(bfloat16_t), y_bf16_split_ctrl);
                 asc_unlock(PIPE_MTE3, kBlockYBF16StoreBufId);
                 vf_norm_quant_block<
                     BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
@@ -256,12 +259,15 @@ struct NormQuantEpilogue {
         asc_unlock(PIPE_V, kRMSNormWeightBufOffset);
         asc_unlock(PIPE_V, kYFP8BufOffset + stage_idx);
 
-        // Store the requested BF16/FP8 outputs
+        // Store the requested BF16/FP8 outputs (Prefill bypasses L2; Decode keeps hot for next op)
+        const auto y_out_store_ctrl = shape_m > 1024
+            ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+            : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
         asc_lock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
         kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).ptr(), ub_y_fp8_ptr, num_rows, BLOCK_H,
-                                  SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+                                  SHAPE_H, y_out_store_ctrl) : void();
         (kStoreBF16 and not (kSplitNormQuant and use_block)) ? copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
-                                  SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+                                  SHAPE_H * sizeof(bfloat16_t), y_out_store_ctrl) : void();
         // MTE3 FIFO also completes the early block BF16 store before slot 0 is reused
         asc_unlock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
 
@@ -398,9 +404,9 @@ public:
         set_flags<PIPE_V, PIPE_MTE2, kNumMixInputStages, kMixInputFlagOffset>();
         set_flags<PIPE_MTE3, PIPE_V, kNumMixOutputStages, kMixOutputFlagOffset>();
         asc_copy_gm2ub_align(ub_mix_scales.ptr(), gm_mix_scales.ptr(), 1, 3 * sizeof(float), 0, 0, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 3 * sizeof(float), 3 * sizeof(float));
+                             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 3 * sizeof(float), 3 * sizeof(float));
         asc_copy_gm2ub_align(ub_mix_bases.ptr(), gm_mix_bases.ptr(), 1, SHAPE_N * sizeof(float), 0, 0, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, SHAPE_N * sizeof(float), SHAPE_N * sizeof(float));
+                             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, SHAPE_N * sizeof(float), SHAPE_N * sizeof(float));
         asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(kMixParamsFlag));
     }
 

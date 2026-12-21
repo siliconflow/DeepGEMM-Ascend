@@ -29,11 +29,34 @@ struct UrmaChannels {
     std::vector<ChannelHandle> channels;
     std::vector<std::string> names;
     void* device_channels = nullptr;
+    uint32_t num_jetties = 0;
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
-                 uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name) {
+                 uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name):
+        num_jetties(num_jetties) {
         if (num_ranks == 1)
             return;
+        DJ_HOST_ASSERT(num_jetties > 0, "num_jetties must be positive");
+        try {
+            init(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties, buffer_name);
+        } catch (...) {
+            destroy();
+            throw;
+        }
+    }
+
+    void destroy() {
+        if (device_channels != nullptr) { aclrtFree(device_channels); device_channels = nullptr; }
+        if (not channels.empty()) { HcommChannelDestroy(channels.data(), channels.size()); channels.clear(); }
+        if (memory != nullptr) { HcommMemUnreg(endpoint, memory); memory = nullptr; }
+        if (endpoint != nullptr) { HcommEndpointDestroy(endpoint); endpoint = nullptr; }
+    }
+
+    ~UrmaChannels() { destroy(); }
+
+private:
+    void init(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
+              uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name) {
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
@@ -71,17 +94,19 @@ struct UrmaChannels {
         DG_HCOMM_CHECK(HcommEndpointGetListenPort(endpoint, &port));
         DJ_HOST_ASSERT(port > 0 and port <= UINT16_MAX);
         std::vector<uint16_t> ports(num_ranks);
-        void* device_ports = nullptr;
+        struct DevicePortsGuard {
+            void* ptr = nullptr;
+            ~DevicePortsGuard() { if (ptr != nullptr) aclrtFree(ptr); }
+        } ports_guard;
         const size_t num_port_bytes = num_ranks * sizeof(uint16_t);
-        DJ_ACL_CHECK(aclrtMalloc(&device_ports, num_port_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
-        auto local_port = static_cast<uint8_t*>(device_ports) + num_port_bytes;
+        DJ_ACL_CHECK(aclrtMalloc(&ports_guard.ptr, num_port_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
+        auto local_port = static_cast<uint8_t*>(ports_guard.ptr) + num_port_bytes;
         const auto port_value = static_cast<uint16_t>(port);
         DJ_ACL_CHECK(aclrtMemcpy(local_port, sizeof(port_value), &port_value, sizeof(port_value), ACL_MEMCPY_HOST_TO_DEVICE));
         const auto stream = c10_npu::getCurrentNPUStream();
-        DG_HCOMM_CHECK(HcclAllGather(local_port, device_ports, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
+        DG_HCOMM_CHECK(HcclAllGather(local_port, ports_guard.ptr, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
         DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-        DJ_ACL_CHECK(aclrtMemcpy(ports.data(), num_port_bytes, device_ports, num_port_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
-        DJ_ACL_CHECK(aclrtFree(device_ports));
+        DJ_ACL_CHECK(aclrtMemcpy(ports.data(), num_port_bytes, ports_guard.ptr, num_port_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
 
         const uint32_t num_channels = std::max(num_jetties, num_ranks - 1);
         // Paired peers must create matching channels; avoid allocating an unused full group
@@ -141,13 +166,6 @@ struct UrmaChannels {
         const size_t num_table_bytes = num_channels * sizeof(ChannelHandle);
         DJ_ACL_CHECK(aclrtMalloc(&device_channels, num_table_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
         DJ_ACL_CHECK(aclrtMemcpy(device_channels, num_table_bytes, channels.data(), num_table_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
-    }
-
-    ~UrmaChannels() {
-        if (device_channels != nullptr) aclrtFree(device_channels);
-        if (not channels.empty()) HcommChannelDestroy(channels.data(), channels.size());
-        if (memory != nullptr) HcommMemUnreg(endpoint, memory);
-        if (endpoint != nullptr) HcommEndpointDestroy(endpoint);
     }
 };
 

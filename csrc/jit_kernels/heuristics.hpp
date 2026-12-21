@@ -682,7 +682,10 @@ static GemmConfig select_gemm_config(const GemmDesc& d) {
     // TODO: smarter heuristics for L2 store hints
     const int num_m_blocks = ceil_div(d.m, config.block_m);
     const int num_n_blocks = ceil_div(d.n, config.block_n);
-    config.l2_ctrl_store_cd = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+    const uint64_t output_bytes = static_cast<uint64_t>(d.m) * static_cast<uint64_t>(d.n) * c10::elementSize(d.cd_dtype);
+    config.l2_ctrl_store_cd = output_bytes <= (8ULL << 20)
+        ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+        : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
     const int num_waves = ceil_div(num_m_blocks * num_n_blocks, d.num_cores);
     if (d.acc && num_waves >= 4 && ceil_div(d.k, config.block_k) >= 16)
         config.l2_ctrl_store_cd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;

@@ -208,26 +208,42 @@ struct Jetty {
             state->completed = state->completions;
     }
 
-    // Consume at most one completion so the caller can keep advancing other coroutines
+    // Joint SQ-lookahead + CQ-credit admission check (reserves 1 CQ slot, closes P0-4).
+    __aicore__ bool can_admit(uint32_t pending_head, uint32_t pending_checkpoints, uint32_t needed_wqes) const {
+        if constexpr (kNumRanks == 1)
+            return true;
+        const uint32_t sq_used = pending_head - state->start_head;
+        const uint32_t cq_used = pending_checkpoints - state->completed;
+        return (state->sq_depth > 4u) and (sq_used + needed_wqes < state->sq_depth - 4u) and
+               (state->cq_depth > 1u) and (cq_used + 1u < state->cq_depth);
+    }
+
+    // Drain all ready completions, persisting cq_tail + sq_tail with one DSB_DDR before cq_doorbell.
     __aicore__ uint32_t poll() {
-        if (state->completed == state->completions)
-            return state->completed;
-        const uint32_t tail = state->completed;
-        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(state->cq +
-            static_cast<uint64_t>(tail & (state->cq_depth - 1)) * state->cqe_bytes);
-        const uint32_t header = asc_load_dev(cqe);
-        if (((header >> 2) & 1) == ((tail & state->cq_depth) != 0))
-            return tail;
-        assert((header >> 16) == 0);
-        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(state->sq_tail);
-        const uint32_t sq_tail = asc_load_dev(sq_tail_ptr);
-        // CQEs count checkpoints; recover the completed SQ WQEBB from the CQE
-        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (state->sq_depth - 1);
-        const uint32_t completed_head = sq_tail + ((completed_slot - sq_tail) & (state->sq_depth - 1)) + 1;
-        ++ state->completed;
-        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail), state->completed);
-        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_doorbell), state->completed & 0x00ffffffu);
-        asc_store_dev(sq_tail_ptr, completed_head);
+        uint32_t tail = state->completed;
+        uint32_t completed_head = state->start_head;
+        bool drained = false;
+        while (tail != state->completions) {
+            const auto cqe = reinterpret_cast<__gm__ uint32_t*>(state->cq +
+                static_cast<uint64_t>(tail & (state->cq_depth - 1)) * state->cqe_bytes);
+            const uint32_t header = asc_load_dev(cqe);
+            if (((header >> 2) & 1) == ((tail & state->cq_depth) != 0))
+                break;
+            assert((header >> 16) == 0);
+            // Reconstruct completed SQ WQEBB from UB start_head (no stale GM reload).
+            const uint32_t completed_slot = asc_load_dev(cqe + 1) & (state->sq_depth - 1);
+            completed_head = completed_head + ((completed_slot - completed_head) & (state->sq_depth - 1)) + 1;
+            ++ tail;
+            drained = true;
+        }
+        if (drained) {
+            state->completed = tail;
+            state->start_head = completed_head;
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail), tail);
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->sq_tail), completed_head);
+            asc_sync_data_barrier(DSB_DDR);
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_doorbell), tail & 0x00ffffffu);
+        }
         return state->completed;
     }
 

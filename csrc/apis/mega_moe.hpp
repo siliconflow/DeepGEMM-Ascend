@@ -53,23 +53,46 @@ struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
+    std::shared_ptr<HCCLSymmetricBuffer> allocation;
     uint32_t num_ai_cores = 0;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(not runtime->is_compile_only(),
                        "Cannot allocate HCCL SymmBuffer under compile-only topology specialization");
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
+        auto alloc_ref = allocation;
+        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [alloc_ref, device, offsets = buffer_offsets](void*) {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
+    }
+
+    // Collective pre-capture initialization (NEVER call lazily inside forward or ACLGraph capture).
+    void init_urma() {
+        const uint32_t num_jetties = static_cast<uint32_t>(runtime->get_num_sms());
+        DJ_HOST_ASSERT(allocation != nullptr and num_jetties > 0);
+        allocation->init_urma(num_jetties);
+    }
+
+    void* urma_device_channels() const {
+        return (allocation != nullptr and allocation->urma != nullptr) ? allocation->urma->device_channels : nullptr;
+    }
+
+    uint32_t urma_num_jetties() const {
+        return (allocation != nullptr and allocation->urma != nullptr) ? allocation->urma->num_jetties : 0u;
+    }
+
+    // Drain device work + embedded HCCL collective barrier before destroying URMA channels.
+    void release_urma() {
+        if (allocation != nullptr)
+            allocation->release_urma();
     }
 
     layout::Workspace get_workspace(layout::Config config) {
@@ -175,7 +198,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    bool use_urma_combine = false
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -238,9 +262,18 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
+    void* urma_channels = nullptr;
+    if (use_urma_combine and num_ranks > 1) {
+        urma_channels = handle.urma_device_channels();
+        DJ_HOST_ASSERT(urma_channels != nullptr,
+                       "use_urma_combine=True requires collective sym_buffer.init_urma() before forward/capture");
+        DJ_HOST_ASSERT(handle.urma_num_jetties() >= workspace.config.num_ai_cores,
+                       "URMA jetty count {} < MegaMoE num_ai_cores {}",
+                       handle.urma_num_jetties(), workspace.config.num_ai_cores);
+    }
     launch_mega_moe({
         .workspace = workspace,
-        .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
+        .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>(), urma_channels},
         .y = y,
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats.has_value() ?
             cumulative_local_expert_recv_stats->data_ptr<int32_t>() : nullptr,
@@ -287,7 +320,10 @@ static void register_apis(py::module_& m) {
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs)
-        .def_readonly("num_ai_cores", &SymmBuffer::num_ai_cores);
+        .def_readonly("num_ai_cores", &SymmBuffer::num_ai_cores)
+        .def("init_urma", &SymmBuffer::init_urma)
+        .def("release_urma", &SymmBuffer::release_urma)
+        .def("has_urma", [](const SymmBuffer& s) { return s.urma_device_channels() != nullptr; });
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
@@ -305,7 +341,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("use_urma_combine") = false);
 }
 
 } // namespace deep_gemm::mega_moe
