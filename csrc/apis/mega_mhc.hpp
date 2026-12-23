@@ -158,6 +158,26 @@ static void mega_mhc(const torch::Tensor& x,
         check_tensor(*y_fp4, torch::kInt8, {num_tokens, hidden / 2}, "y_fp4");
     if (y_fp4_sf.has_value())
         check_tensor(*y_fp4_sf, torch::kShort, {num_tokens, hidden / kHiddenPerSFWord}, "y_fp4_sf");
+    const auto check_no_overlap = [](const torch::Tensor& a, const torch::Tensor& b,
+                                     const char* name_a, const char* name_b) {
+        if (a.is_meta() or b.is_meta() or a.numel() == 0 or b.numel() == 0)
+            return;
+        const auto byte_span = [](const torch::Tensor& t) -> std::pair<uintptr_t, uintptr_t> {
+            const auto base = reinterpret_cast<uintptr_t>(t.data_ptr());
+            int64_t max_elem = 0;
+            for (int64_t d = 0; d < t.dim(); ++d)
+                if (t.size(d) > 1)
+                    max_elem += (t.size(d) - 1) * t.stride(d);
+            return {base, base + static_cast<uintptr_t>((max_elem + 1) * t.element_size())};
+        };
+        const auto [a0, a1] = byte_span(a);
+        const auto [b0, b1] = byte_span(b);
+        DJ_HOST_ASSERT(a1 <= b0 or b1 <= a0, "{} and {} must not alias", name_a, name_b);
+    };
+    if (y_fp8.has_value() and y_fp4.has_value())
+        check_no_overlap(*y_fp8, *y_fp4, "y_fp8", "y_fp4");
+    if (y_sf.has_value() and y_fp4_sf.has_value())
+        check_no_overlap(*y_sf, *y_fp4_sf, y_routed_sf.has_value() ? "y_routed_sf" : "y_gemm_sf", "y_fp4_sf");
     if (num_tokens == 0)
         return;
 
@@ -175,6 +195,7 @@ static bool is_supported_mhc_config(const int64_t& hidden, const int& hc_mult = 
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("_mega_mhc_supports_fp4") = true;
     m.def("is_supported_mhc_config",
           &is_supported_mhc_config,
           py::arg("hidden"),

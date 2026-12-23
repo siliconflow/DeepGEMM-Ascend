@@ -316,7 +316,7 @@ static void compile_mega_moe_for_topology(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
     uint32_t num_ai_cores, bool low_latency, bool is_fp32_output, bool has_rms_norm,
-    const std::string& mma_type = "fp8xfp4") {
+    const std::string& mma_type = "fp8xfp4", bool use_urma_combine = false) {
     DJ_HOST_ASSERT(runtime->get_dry_run(),
                    "compile_mega_moe_for_topology requires dry-run mode and cannot launch");
     const auto parsed_mma_type = parse_mma_type(mma_type);
@@ -328,7 +328,7 @@ static void compile_mega_moe_for_topology(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, static_cast<deep_gemm::mega_moe::layout::MMAType>({})>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, static_cast<deep_gemm::mega_moe::layout::MMAType>({})>);
 }}
 
 )",
@@ -336,7 +336,9 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         low_latency, workspace.num_max_progress_blocks,
         is_fp32_output ? "float" : "bfloat16_t",
-        has_rms_norm, config.num_ai_cores, static_cast<uint32_t>(config.mma_type));
+        has_rms_norm, config.num_ai_cores,
+        use_urma_combine and config.num_ranks > 1,
+        static_cast<uint32_t>(config.mma_type));
     jit->compile_without_load("mega_moe", code);
 }
 
@@ -360,7 +362,7 @@ static void register_apis(py::module_& m) {
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("num_shared_experts"),
           py::arg("num_ai_cores"), py::arg("low_latency") = false,
           py::arg("is_fp32_output") = false, py::arg("has_rms_norm") = false,
-          py::arg("mma_type") = "fp8xfp4");
+          py::arg("mma_type") = "fp8xfp4", py::arg("use_urma_combine") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
