@@ -17,7 +17,8 @@ template <
     uint32_t kWSBlockM = layout::mega_mhc::get_workspace_block_m(kKernelNumAICores, BLOCK_M),
     uint32_t kKernelNumKSplits = layout::mega_mhc::get_num_k_splits(kKernelNumAICores),
     uint32_t kKernelPrenormL0CStages = layout::mega_mhc::get_prenorm_l0c_stages(
-        kKernelNumAICores, kKernelNumKSplits, BLOCK_M, kEpilogueBlockM)
+        kKernelNumAICores, kKernelNumKSplits, BLOCK_M, kEpilogueBlockM),
+    bool kStoreFP4 = false
 >
 __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     using Topology = CoreTopology<kKernelNumAICores>;
@@ -32,7 +33,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     static_assert(kNumKSplits > 0 and Topology::kNumAIC >= kNumKSplits and Topology::kNumAIC % kNumKSplits == 0);
     static_assert(kWSBlockM == get_workspace_block_m(Topology::kNumAIC, BLOCK_M));
     static_assert(kWSBlockM % BLOCK_M == 0 and kWSBlockM % SUB_BLOCK_M == 0 and kWSBlockM % kEpilogueBlockM == 0);
-    static_assert(kStoreBF16 or kStoreFP8);
+    static_assert(kStoreBF16 or kStoreFP8 or kStoreFP4);
     asc_init();
     const auto& args = get_replicated_args<KernelArgs>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
@@ -503,7 +504,8 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
         using NormQuant = NormQuantEpilogue<
             SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant,
+            kStoreFP4>;
         using Mix = MixEpilogue<
             SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
             kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float)), kWSBlockM>;
