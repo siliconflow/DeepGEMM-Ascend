@@ -152,6 +152,28 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
     return exponent.contiguous().view(torch.int16)
 
 
+class _MegaMoeWeights(tuple):
+    """2-tuple (weight, scale) tagged with its packed FP4 stage layout mode."""
+
+    def __new__(cls, weight: torch.Tensor, scale: torch.Tensor, stage_mma: str):
+        obj = super().__new__(cls, (weight, scale))
+        obj.stage_mma = stage_mma
+        return obj
+
+
+def _check_weight_stage_mma(
+    weights: tuple[torch.Tensor, torch.Tensor],
+    expected_stage_mma: str,
+    label: str,
+) -> None:
+    actual = getattr(weights, 'stage_mma', None)
+    if actual is not None and actual != expected_stage_mma:
+        raise ValueError(
+            f'MegaMoE {label} weights prepared for {actual!r} cannot be used '
+            f'with SymmBuffer expecting {expected_stage_mma!r}'
+        )
+
+
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
@@ -186,6 +208,10 @@ def transform_weights_for_mega_moe(
             l1_sf = _scale_fp4_weight_sf(l1_sf)
         if not l2_native_fp4:
             l2_sf = _scale_fp4_weight_sf(l2_sf)
+        return (
+            _MegaMoeWeights(l1_w, l1_sf, 'fp4xfp4' if l1_native_fp4 else 'fp8xfp4'),
+            _MegaMoeWeights(l2_w, l2_sf, 'fp4xfp4' if l2_native_fp4 else 'fp8xfp4'),
+        )
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
 
@@ -210,6 +236,16 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    _check_weight_stage_mma(
+        l1_weights,
+        'fp4xfp4' if sym_buffer.mma_type in ('fp4xfp4_l1', 'fp4xfp4') else 'fp8xfp4',
+        'l1',
+    )
+    _check_weight_stage_mma(
+        l2_weights,
+        'fp4xfp4' if sym_buffer.mma_type == 'fp4xfp4' else 'fp8xfp4',
+        'l2',
+    )
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
