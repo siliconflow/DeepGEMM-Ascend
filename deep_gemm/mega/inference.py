@@ -160,6 +160,19 @@ class _MegaMoeWeights(tuple):
         obj.stage_mma = stage_mma
         return obj
 
+    def with_tensors(self, weight: torch.Tensor, scale: torch.Tensor) -> '_MegaMoeWeights':
+        return type(self)(weight, scale, self.stage_mma)
+
+    def __copy__(self) -> '_MegaMoeWeights':
+        return self.with_tensors(self[0], self[1])
+
+    def __deepcopy__(self, memo) -> '_MegaMoeWeights':
+        import copy
+        return self.with_tensors(copy.deepcopy(self[0], memo), copy.deepcopy(self[1], memo))
+
+    def __reduce__(self):
+        return (type(self), (self[0], self[1], self.stage_mma))
+
 
 def _check_weight_stage_mma(
     weights: tuple[torch.Tensor, torch.Tensor],
@@ -167,6 +180,11 @@ def _check_weight_stage_mma(
     label: str,
 ) -> None:
     actual = getattr(weights, 'stage_mma', None)
+    if expected_stage_mma == 'fp4xfp4' and actual != 'fp4xfp4':
+        raise ValueError(
+            f'MegaMoE {label} weights must carry verified native FP4 layout '
+            f'metadata (got stage_mma={actual!r}) for SymmBuffer expecting {expected_stage_mma!r}'
+        )
     if actual is not None and actual != expected_stage_mma:
         raise ValueError(
             f'MegaMoE {label} weights prepared for {actual!r} cannot be used '
