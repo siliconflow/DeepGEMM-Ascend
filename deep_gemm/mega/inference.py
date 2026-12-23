@@ -29,7 +29,9 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+        assert mma_type in ('fp8xfp4', 'fp4xfp4_l1', 'fp4xfp4'), (
+            f'Ascend MegaMoE supports fp8xfp4, fp4xfp4_l1, or fp4xfp4, got `{mma_type}`'
+        )
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
         self.num_experts = num_experts
@@ -105,10 +107,10 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
-    # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+def _transform_weight_nz(t: torch.Tensor, *, native_fp4: bool = False) -> torch.Tensor:
+    # AIV0-expanded FP4 uses 16 packed bytes per K32 group; FP8 and native FP4 K64-NZ use 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 16 if (t.dtype == torch.int8 and not native_fp4) else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -153,10 +155,12 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    mma_type: str = 'fp8xfp4',
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    assert mma_type in ('fp8xfp4', 'fp4xfp4_l1', 'fp4xfp4'), f'Unsupported mma_type: `{mma_type}`'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
@@ -168,14 +172,20 @@ def transform_weights_for_mega_moe(
     assert l1_sf.dtype == l2_sf.dtype == torch.int16
     assert l1_w.size(-1) * (2 if l1_w.dtype == torch.int8 else 1) == l1_sf.size(-1) * 64
     assert l2_w.size(-1) * (2 if l2_w.dtype == torch.int8 else 1) == l2_sf.size(-1) * 64
+    is_fp4_routed = l1_w.dtype == torch.int8
+    l1_native_fp4 = is_fp4_routed and mma_type in ('fp4xfp4_l1', 'fp4xfp4')
+    l2_native_fp4 = is_fp4_routed and mma_type == 'fp4xfp4'
     l1_w = _interleave_weights(l1_w)
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
-        l1_sf = _scale_fp4_weight_sf(l1_sf)
-        l2_sf = _scale_fp4_weight_sf(l2_sf)
+    l1_w = _transform_weight_nz(l1_w, native_fp4=l1_native_fp4)
+    l2_w = _transform_weight_nz(l2_w, native_fp4=l2_native_fp4)
+    if is_fp4_routed:
+        if not l1_native_fp4:
+            l1_sf = _scale_fp4_weight_sf(l1_sf)
+        if not l2_native_fp4:
+            l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
 
@@ -214,5 +224,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         activation, activation_clamp,
         fast_math,
         rms_weight, rms_eps, low_latency,
-        use_urma_combine
+        use_urma_combine, sym_buffer.mma_type
     )
