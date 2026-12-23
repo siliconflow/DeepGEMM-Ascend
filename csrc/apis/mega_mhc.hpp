@@ -49,14 +49,17 @@ namespace py = pybind11;
  *     y_gemm_sf            [T,H/64] int16 column-major | None
  *     y_routed_sf          [T,H/64] int16 row-major | None
  *     y_shared_sf          Must be None on Ascend
+ *     y_fp4                [T,H/2] int8 packed E2M1 | None
+ *     y_fp4_sf             [T,H/64] int16 row-major | None
  *
  * Returns None; results are written into the supplied output tensors.
  *
  * shifted_prev_mix supplies the previous sublayer's pre-mix for PreApply;
  * new_prev_mix receives the newly computed coefficients for the next sublayer.
- * y_bf16 and y_fp8 are independent optional outputs; at least one is required.
- * With y_fp8, supply exactly one of y_gemm_sf and y_routed_sf. FP8 is quantized
- * from the normalized value rounded to BF16, including FP8-only output.
+ * y_bf16, y_fp8, and y_fp4 are independent optional outputs; at least one is required.
+ * With y_fp8, supply exactly one of y_gemm_sf and y_routed_sf. With y_fp4, supply y_fp4_sf.
+ * FP8 and FP4 are quantized from the normalized value rounded to BF16.
+ * Neither y_fp4 nor y_fp4_sf may overlap any other output tensor in memory.
  *
  * Each SF covers 32 H elements; two adjacent UE8M0 exponent bytes are packed
  * into one int16. y_routed_sf must be contiguous; y_gemm_sf must have
@@ -158,10 +161,7 @@ static void mega_mhc(const torch::Tensor& x,
         check_tensor(*y_fp4, torch::kInt8, {num_tokens, hidden / 2}, "y_fp4");
     if (y_fp4_sf.has_value())
         check_tensor(*y_fp4_sf, torch::kShort, {num_tokens, hidden / kHiddenPerSFWord}, "y_fp4_sf");
-    const auto check_no_overlap = [](const torch::Tensor& a, const torch::Tensor& b,
-                                     const char* name_a, const char* name_b) {
-        if (a.is_meta() or b.is_meta() or a.numel() == 0 or b.numel() == 0)
-            return;
+    if (y_fp4.has_value()) {
         const auto byte_span = [](const torch::Tensor& t) -> std::pair<uintptr_t, uintptr_t> {
             const auto base = reinterpret_cast<uintptr_t>(t.data_ptr());
             int64_t max_elem = 0;
@@ -170,14 +170,29 @@ static void mega_mhc(const torch::Tensor& x,
                     max_elem += (t.size(d) - 1) * t.stride(d);
             return {base, base + static_cast<uintptr_t>((max_elem + 1) * t.element_size())};
         };
-        const auto [a0, a1] = byte_span(a);
-        const auto [b0, b1] = byte_span(b);
-        DJ_HOST_ASSERT(a1 <= b0 or b1 <= a0, "{} and {} must not alias", name_a, name_b);
-    };
-    if (y_fp8.has_value() and y_fp4.has_value())
-        check_no_overlap(*y_fp8, *y_fp4, "y_fp8", "y_fp4");
-    if (y_sf.has_value() and y_fp4_sf.has_value())
-        check_no_overlap(*y_sf, *y_fp4_sf, y_routed_sf.has_value() ? "y_routed_sf" : "y_gemm_sf", "y_fp4_sf");
+        const auto check_no_overlap = [&](const torch::Tensor& a, const torch::Tensor& b,
+                                          const char* name_a, const char* name_b) {
+            if (a.is_meta() or b.is_meta() or a.numel() == 0 or b.numel() == 0)
+                return;
+            const auto [a0, a1] = byte_span(a);
+            const auto [b0, b1] = byte_span(b);
+            DJ_HOST_ASSERT(a1 <= b0 or b1 <= a0, "{} and {} must not alias", name_a, name_b);
+        };
+        std::vector<std::pair<const char*, torch::Tensor>> outputs = {
+            {"new_residual", new_residual},
+            {"new_prev_mix", new_prev_mix},
+            {"new_post_mix", new_post_mix},
+            {"new_comb_res_mix", new_comb_res_mix},
+        };
+        if (y_bf16.has_value()) outputs.emplace_back("y_bf16", *y_bf16);
+        if (y_fp8.has_value()) outputs.emplace_back("y_fp8", *y_fp8);
+        if (y_sf.has_value()) outputs.emplace_back(y_routed_sf.has_value() ? "y_routed_sf" : "y_gemm_sf", *y_sf);
+        check_no_overlap(*y_fp4, *y_fp4_sf, "y_fp4", "y_fp4_sf");
+        for (const auto& [name, out] : outputs) {
+            check_no_overlap(*y_fp4, out, "y_fp4", name);
+            check_no_overlap(*y_fp4_sf, out, "y_fp4_sf", name);
+        }
+    }
     if (num_tokens == 0)
         return;
 

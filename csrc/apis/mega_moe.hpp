@@ -120,6 +120,10 @@ struct SymmBuffer {
         return workspace;
     }
 
+    uint32_t get_num_max_progress_blocks() const {
+        return num_max_progress_blocks;
+    }
+
 private:
     uint32_t num_max_progress_blocks = 0;
 };
@@ -316,14 +320,19 @@ static void compile_mega_moe_for_topology(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
     uint32_t num_ai_cores, bool low_latency, bool is_fp32_output, bool has_rms_norm,
-    const std::string& mma_type = "fp8xfp4", bool use_urma_combine = false) {
+    const std::string& mma_type = "fp8xfp4", bool use_urma_combine = false,
+    uint32_t num_max_progress_blocks = 0) {
     DJ_HOST_ASSERT(runtime->get_dry_run(),
                    "compile_mega_moe_for_topology requires dry-run mode and cannot launch");
     const auto parsed_mma_type = parse_mma_type(mma_type);
-    const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts,
-                                         num_ai_cores, kNumSubAIVsPerAIC * num_ai_cores, parsed_mma_type);
-    const auto& config = workspace.config;
+    const auto base_workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                              hidden, intermediate_hidden, num_shared_experts,
+                                              num_ai_cores, kNumSubAIVsPerAIC * num_ai_cores, parsed_mma_type);
+    const auto& config = base_workspace.config;
+    const layout::Workspace workspace{config, num_max_progress_blocks};
+    DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
+                   "num_max_progress_blocks ({}) is smaller than required ({})",
+                   num_max_progress_blocks, config.get_num_max_progress_blocks());
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
@@ -344,12 +353,15 @@ static void __instantiate() {{
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.attr("_mega_moe_compile_supports_urma") = true;
+    m.attr("_mega_moe_compile_supports_progress_blocks") = true;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs)
         .def_readonly("num_ai_cores", &SymmBuffer::num_ai_cores)
+        .def_property_readonly("num_max_progress_blocks", &SymmBuffer::get_num_max_progress_blocks)
         .def("init_urma", &SymmBuffer::init_urma)
         .def("release_urma", &SymmBuffer::release_urma)
         .def("has_urma", [](const SymmBuffer& s) { return s.urma_device_channels() != nullptr; });
@@ -362,7 +374,8 @@ static void register_apis(py::module_& m) {
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("num_shared_experts"),
           py::arg("num_ai_cores"), py::arg("low_latency") = false,
           py::arg("is_fp32_output") = false, py::arg("has_rms_norm") = false,
-          py::arg("mma_type") = "fp8xfp4", py::arg("use_urma_combine") = false);
+          py::arg("mma_type") = "fp8xfp4", py::arg("use_urma_combine") = false,
+          py::arg("num_max_progress_blocks") = 0);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
