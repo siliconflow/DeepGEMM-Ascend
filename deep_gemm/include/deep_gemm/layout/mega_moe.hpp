@@ -38,6 +38,13 @@ enum ProgressStage : uint32_t {
     kNumProgressStages
 };
 
+// Routed MMA precision modes (shared experts always remain W8A8 FP8xFP8)
+enum class MMAType : uint8_t {
+    kFP8xFP4 = 0,     // Routed L1/L2: W4A8 (AIV0 expands FP4 weights -> FP8)
+    kFP4xFP4L1 = 1,   // Routed L1: native W4A4 FP4xFP4; Routed L2: W4A8
+    kFP4xFP4 = 2,     // Routed L1/L2: native W4A4 FP4xFP4 (no AIV0 weight dequant)
+};
+
 // Keep capacity calculations independent of include order
 template <typename lhs_t, typename rhs_t>
 static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltype(value + divisor) {
@@ -53,9 +60,16 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    uint32_t num_ai_cores = kNumAICores;
+    MMAType mma_type = MMAType::kFP8xFP4;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+
+    constexpr __aicore__ bool is_l1_fp4() const { return mma_type != MMAType::kFP8xFP4; }
+    constexpr __aicore__ bool is_l2_fp4() const { return mma_type == MMAType::kFP4xFP4; }
+    constexpr __aicore__ uint32_t get_l1_row_bytes() const { return hidden / (is_l1_fp4() ? 2u : 1u); }
+    constexpr __aicore__ uint32_t get_l2_row_bytes() const { return intermediate_hidden / (is_l2_fp4() ? 2u : 1u); }
 
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
@@ -71,6 +85,10 @@ struct Config {
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
+
+    // Core topology helpers derived from registered num_ai_cores
+    constexpr __aicore__ uint32_t get_num_aivs() const { return 2 * num_ai_cores; }
+    constexpr __aicore__ uint32_t get_num_ai_cores_per_domain() const { return num_ai_cores / kNumLocalityDomains; }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -96,7 +114,7 @@ struct Config {
 
     constexpr __aicore__ uint32_t get_num_ring_blocks() const {
         // Linear2 head, block-boundary rounding and one extra Linear1 wave of lookahead
-        const uint32_t num_compute_blocks = 1 + ceil_div(kNumAICores, hidden / BLOCK_N) + ceil_div(3 * kNumAICores, intermediate_hidden / (BLOCK_N / 2));
+        const uint32_t num_compute_blocks = 1 + ceil_div(num_ai_cores, hidden / BLOCK_N) + ceil_div(3 * num_ai_cores, intermediate_hidden / (BLOCK_N / 2));
         // Keep a filling batch and a completion-pending batch beyond the compute window
         const uint32_t num_ring_blocks = aligned(num_compute_blocks + 2 * kNumCompletionMBlocks, kNumCompletionMBlocks);
         return get_num_max_m_blocks() < num_ring_blocks ? static_cast<uint32_t>(get_num_max_m_blocks()) : num_ring_blocks;
@@ -185,11 +203,11 @@ private:
 
 public:
     struct FP8Buffer {
-        Buffer<fp8_t> data;
+        Buffer<uint8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
+        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t pack_factor = 1):
+            data{offset, num_rows * (num_cols / pack_factor), kNumBufferAlignmentBytes},
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
@@ -214,8 +232,8 @@ public:
         Buffer<uint8_t, kL2SectorBytes> metadata_ready;
     } progress{
         .blocks = {next_offset, static_cast<uint64_t>(kNumProgressStages) * num_max_progress_blocks * kNumProgressShards},
-        .num_issued_gemms = {next_offset, kNumAICores},
-        .metadata_ready = {next_offset, kNumAICores},
+        .num_issued_gemms = {next_offset, config.num_ai_cores},
+        .metadata_ready = {next_offset, config.num_ai_cores},
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
@@ -229,7 +247,7 @@ public:
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.is_l1_fp4() ? 2u : 1u},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
@@ -245,10 +263,10 @@ public:
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.is_l1_fp4() ? 2u : 1u},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.is_l2_fp4() ? 2u : 1u},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
@@ -257,7 +275,10 @@ public:
         next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
         kNumBufferAlignmentBytes};
 
-    // Shared Linear2 inputs; Linear1 reads original tokens
+    // Dedicated FP8 shared Linear1 inputs when routed Linear1 uses FP4; otherwise aliased to input.acts
+    FP8Buffer shared_l1_acts{next_offset, (config.is_l1_fp4() and config.num_shared_experts > 0) ? config.num_max_tokens_per_rank : 0, config.hidden};
+
+    // Shared Linear2 inputs
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
 
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route

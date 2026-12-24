@@ -35,12 +35,12 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
     }
 }
 
-// Linear1 epilogue: SwiGLU and FP8 quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
-__simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
+// Linear1 epilogue: SwiGLU and MXFP8 (or native OCP MXFP4) quantization
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kOutputFP4 = false>
+__simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
-    constexpr uint32_t kNumRowsPerIteration = 2;
+    constexpr uint32_t kNumRowsPerIteration = kOutputFP4 ? 1 : 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
@@ -48,6 +48,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     const vector_bool group_mask_b32 = asc_create_mask_b32(PAT_VL32);
     const vector_bool pair_mask_b32 = asc_create_mask_b32(PAT_VL64);
     const auto high_group_mask_b32 = asc_not(group_mask_b32, pair_mask_b32);
+    const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
     vector_int32_t arange_b32;
@@ -60,7 +61,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
     auto gate_ptr = input;
     auto up_ptr = input + layout::BLOCK_N / 2;
-    auto output_ptr = reinterpret_cast<__ubuf__ uint8_t*>(output);
+    auto output_ptr = output;
 
     for (uint32_t m_idx = 0; m_idx < valid_m; m_idx += kNumRowsPerIteration) {
         // Load gate/up as FP32
@@ -80,8 +81,9 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         // Load route weights; odd tails use the allocated padding row
         vector_float route_weight[kNumRowsPerIteration];
         if constexpr (kApplyRouteWeight) {
-            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-            asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
+            #pragma unroll
+            for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++ m_offset)
+                asc_loadalign_brc_postupdate(route_weight[m_offset], route_weights, 1);
         }
 
         // Clamp gate above and up on both sides
@@ -115,24 +117,33 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_duplicate(bits[0], bits[0], pair_mask_b32);
             asc_duplicate(bits[1], bits[1], pair_mask_b32);
 
-            // Round max(amax, 1e-4) / 448 up to a power of two
             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
-            asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
-            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
-                           reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+            if constexpr (not kOutputFP4) {
+                // Round max(amax, 1e-4) / 448 up to a power of two
+                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+                asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+                asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+            } else {
+                // OCP MXFP4 scale: 2^(floor(log2(max(amax, 1e-4))) - 2) matching npu_dynamic_mx_quant
+                asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+                asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x01000000, pair_mask_b32);  // Subtract 2 from exponent
+            }
             asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
             vector_uint32_t inv_scale_bits;
             asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
-            // Store FP8 and UE8M0 scales
-            vector_fp8_e4m3fn_t value_fp8;
-            asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
-                                        reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
-            output_ptr += MX_SF_DIVISOR;
+            if constexpr (not kOutputFP4) {
+                // Store FP8
+                vector_fp8_e4m3fn_t value_fp8;
+                asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+                output_ptr += MX_SF_DIVISOR;
+            }
 
             // Pack both group scales into int16 entries indexed by SF pair and row
             asc_shiftright_scalar(bits[0], bits[0], 23, pair_mask_b32);
@@ -142,6 +153,27 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                       reinterpret_cast<vector_uint8_t&>(bits[1]));
             asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
                                reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
+        }
+
+        if constexpr (kOutputFP4) {
+            // Pack each 128-element row (2 SF pairs) into 64 contiguous E2M1x2 bytes
+            #pragma unroll
+            for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++ m_offset) {
+                const uint32_t row_base = m_offset * kNumPairsPerRow;
+                vector_bfloat16_t bf16_lo, bf16_hi;
+                asc_float2bfloat16_rn(bf16_lo, value[row_base], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_float2bfloat16_rn(bf16_hi, value[row_base + 1], pair_mask_b32, ASC_POSITION_EVEN);
+                vector_uint16_t packed_bf16, unused_odd;
+                asc_deintlv(packed_bf16, unused_odd,
+                            reinterpret_cast<vector_uint16_t&>(bf16_lo),
+                            reinterpret_cast<vector_uint16_t&>(bf16_hi));
+                vector_fp4x2_e2m1_t q_fp4;
+                asc_bfloat162e2m1x2_rn(q_fp4, reinterpret_cast<vector_bfloat16_t&>(packed_bf16),
+                                       mask_b16, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(q_fp4), pair_mask_b32);
+                output_ptr += (layout::BLOCK_N / 2) / 2;
+            }
         }
     }
 }

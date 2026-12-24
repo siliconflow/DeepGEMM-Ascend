@@ -39,11 +39,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool use_urma_combine = args.sym_buffer.urma_channels != nullptr;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, static_cast<deep_gemm::mega_moe::layout::MMAType>({})>);
 }}
 
 )",
@@ -51,15 +52,18 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr);
+        args.rms_weight != nullptr, config.num_ai_cores, use_urma_combine,
+        static_cast<uint32_t>(config.mma_type));
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
     }
+    DJ_HOST_ASSERT(not runtime->is_compile_only(),
+                   "Cannot launch mega_moe under compile-only topology specialization");
     const auto kernel = jit->compile("mega_moe", code);
 
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+    jit->launch(kernel, {.stream = stream, .num_blocks = static_cast<int>(config.num_ai_cores)},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps);
 }

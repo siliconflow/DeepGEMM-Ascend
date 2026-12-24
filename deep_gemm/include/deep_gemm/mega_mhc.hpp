@@ -12,13 +12,28 @@ template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    uint32_t kKernelNumAICores = deep_gemm::kNumAICores,
+    uint32_t kWSBlockM = layout::mega_mhc::get_workspace_block_m(kKernelNumAICores, BLOCK_M),
+    uint32_t kKernelNumKSplits = layout::mega_mhc::get_num_k_splits(kKernelNumAICores),
+    uint32_t kKernelPrenormL0CStages = layout::mega_mhc::get_prenorm_l0c_stages(
+        kKernelNumAICores, kKernelNumKSplits, BLOCK_M, kEpilogueBlockM),
+    bool kStoreFP4 = false
 >
 __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+    using Topology = CoreTopology<kKernelNumAICores>;
+    constexpr uint32_t kNumKSplits = kKernelNumKSplits;
+    constexpr uint32_t kNumAIVCores = Topology::kNumAIV;
+    constexpr uint32_t kNumAICoresPerSplit = Topology::kNumAIC / kNumKSplits;
+    static_assert(kKernelPrenormL0CStages > 0);
+    constexpr uint32_t kNumTokensPerChunk = kKernelPrenormL0CStages * kNumAICoresPerSplit * BLOCK_M;
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
-    static_assert(kStoreBF16 or kStoreFP8);
+    static_assert(kNumKSplits > 0 and Topology::kNumAIC >= kNumKSplits and Topology::kNumAIC % kNumKSplits == 0);
+    static_assert(kWSBlockM == get_workspace_block_m(Topology::kNumAIC, BLOCK_M));
+    static_assert(kWSBlockM % BLOCK_M == 0 and kWSBlockM % SUB_BLOCK_M == 0 and kWSBlockM % kEpilogueBlockM == 0);
+    static_assert(kStoreBF16 or kStoreFP8 or kStoreFP4);
     asc_init();
     const auto& args = get_replicated_args<KernelArgs>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
@@ -31,8 +46,10 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
 
     constexpr uint32_t SHAPE_H = SHAPE_K / kNumRoutes;
     static_assert(NORM_BLOCK_H > 0 and SHAPE_H % NORM_BLOCK_H == 0 and NORM_BLOCK_H % BLOCK_H == 0);
-    constexpr uint32_t kHiddenPerSplit = SHAPE_H / kNumKSplits;
-    static_assert(SHAPE_K % (kNumKSplits * BLOCK_K) == 0);
+    constexpr uint32_t kTotalHBlocks = SHAPE_H / BLOCK_H;
+    static_assert(SHAPE_H % BLOCK_H == 0 and kTotalHBlocks >= kNumKSplits);
+    constexpr uint32_t kBaseHBlocksPerSplit = kTotalHBlocks / kNumKSplits;
+    constexpr uint32_t kExtraHSplits = kTotalHBlocks % kNumKSplits;
 
     // Post MAD geometry
     //                           [ residual (16x128) ]
@@ -98,16 +115,18 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
 
     // Workspace for Prenorm partials and HC/RMS square sums
-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
+    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits, kWSBlockM> workspace_layout(shape_m);
     const gm_ptr<float> gm_prenorm(kNumHCOutputs, reinterpret_cast<uintptr_t>(workspace_layout.prenorm.get_ptr(workspace)));
     const gm_ptr<float> gm_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.hc_sqr_sum.get_ptr(workspace)));
     const gm_ptr<float> gm_rms_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.rms_sqr_sum.get_ptr(workspace)));
 
-    // Keep the same token capacity per chunk for either M tile
+    // Partition whole BLOCK_H tiles across K-splits (differs by at most 1 BLOCK_H on non-divisible SKUs)
     const uint32_t k_split_idx = asc_get_block_idx() / kNumAICoresPerSplit;
     const uint32_t core_idx_in_k_split = asc_get_block_idx() % kNumAICoresPerSplit;
-    const uint32_t h_begin_idx = k_split_idx * kHiddenPerSplit;
-    const uint32_t h_end_idx = h_begin_idx + kHiddenPerSplit;
+    const uint32_t split_h_block_begin = k_split_idx * kBaseHBlocksPerSplit + min(k_split_idx, kExtraHSplits);
+    const uint32_t split_h_blocks = kBaseHBlocksPerSplit + (k_split_idx < kExtraHSplits ? 1u : 0u);
+    const uint32_t h_begin_idx = split_h_block_begin * BLOCK_H;
+    const uint32_t h_end_idx = h_begin_idx + split_h_blocks * BLOCK_H;
     const uint32_t num_m_blocks = ceil_div(shape_m, BLOCK_M);
 
     // AIC: seed free events, produce Post results and accumulate resident Prenorm blocks
@@ -405,7 +424,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
                     const uint32_t prenorm_l0c_stage_idx = (m_block_idx - m_block_base_idx) / kNumAICoresPerSplit;
                     const uint32_t actual_m = kFullMBlocks ? BLOCK_M : min(shape_m - m_idx, BLOCK_M);
                     const auto l0c_prenorm_stage = l0c_prenorm[prenorm_l0c_stage_idx].as_mad_aligned(actual_m, kNumHCOutputs);
-                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M>(m_idx, k_split_idx);
+                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M, kWSBlockM>(m_idx, k_split_idx);
                     copy_l0c_to_gm(gm_prenorm.index(workspace_m_idx, 0).ptr(), l0c_prenorm_stage, actual_m,
                                    kNumHCOutputs, kNumHCOutputs, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 }
@@ -474,20 +493,22 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
 
         constexpr uint32_t kNumMainStepsBeforeNorm = 4;
         constexpr uint32_t kSqrSumMStride = kNumAICoresPerSplit * BLOCK_M;
-        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride>();
+        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride, kWSBlockM>();
 
         // RMS groups contain whole producer stores and whole epilogue tasks
         constexpr uint32_t kRMSSqrSumBlockM = kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M;
         static_assert(kRMSSqrSumBlockM % SUB_BLOCK_M == 0 and kRMSSqrSumBlockM % kEpilogueBlockM == 0 and kSqrSumMStride % kRMSSqrSumBlockM == 0);
+        static_assert(kWSBlockM % kRMSSqrSumBlockM == 0);
         static_assert(not kSplitNormQuant or (kStoreBF16 and kStoreFP8));
         // Place epilogue storage and buffer IDs after the main AIV workspace
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
         using NormQuant = NormQuantEpilogue<
             SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant,
+            kStoreFP4>;
         using Mix = MixEpilogue<
             SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
-            kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float))>;
+            kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float)), kWSBlockM>;
         static_assert(kNumMBlocksPerChunk * BLOCK_M % (kNumAIVCores * kEpilogueBlockM) == 0);
         constexpr uint32_t kNumEpilogueMBlocksPerChunk = kNumMBlocksPerChunk * BLOCK_M / kEpilogueBlockM;
 
@@ -755,7 +776,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             if (num_sqr_sum_m_blocks > 0) {
                 asc_unlock(PIPE_V, kUBSqrSumBufOffset);
                 asc_lock(PIPE_MTE3, kUBSqrSumBufOffset);
-                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
+                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M, kWSBlockM>(sub_m_idx, k_split_idx);
                 asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
                                      SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                                      kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());

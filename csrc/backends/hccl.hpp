@@ -51,8 +51,41 @@ private:
 
 public:
     void init_urma(uint32_t num_jetties) {
-        if (urma == nullptr)
+        if (urma == nullptr) {
             urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties, memory_tag);
+        } else {
+            DJ_HOST_ASSERT(urma->num_jetties == num_jetties,
+                           "URMA already initialized with {} jetties, requested {}",
+                           urma->num_jetties, num_jetties);
+        }
+    }
+
+    // Drain device work and execute an embedded all-rank HCCL barrier before destroying URMA queues.
+    void release_urma() {
+        DJ_ACL_CHECK(aclrtSynchronizeDevice());
+        if (urma == nullptr)
+            return;
+        if (num_ranks > 1) {
+            constexpr uint16_t kReleaseSentinel = 0xA55Au;
+            struct DeviceBarrierGuard {
+                void* ptr = nullptr;
+                ~DeviceBarrierGuard() { if (ptr != nullptr) aclrtFree(ptr); }
+            } guard;
+            const size_t recv_bytes = num_ranks * sizeof(uint16_t);
+            DJ_ACL_CHECK(aclrtMalloc(&guard.ptr, recv_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
+            auto* local_val = static_cast<uint8_t*>(guard.ptr) + recv_bytes;
+            DJ_ACL_CHECK(aclrtMemcpy(local_val, sizeof(kReleaseSentinel), &kReleaseSentinel,
+                                     sizeof(kReleaseSentinel), ACL_MEMCPY_HOST_TO_DEVICE));
+            const auto stream = c10_npu::getCurrentNPUStream();
+            DG_HCCL_CHECK(HcclAllGather(local_val, guard.ptr, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
+            DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
+            std::vector<uint16_t> peers(num_ranks, 0);
+            DJ_ACL_CHECK(aclrtMemcpy(peers.data(), recv_bytes, guard.ptr, recv_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+            for (uint32_t r = 0; r < num_ranks; ++ r)
+                DJ_HOST_ASSERT(peers[r] == kReleaseSentinel,
+                               "URMA release barrier sentinel mismatch from rank {}: {:#x}", r, peers[r]);
+        }
+        urma.reset();
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(

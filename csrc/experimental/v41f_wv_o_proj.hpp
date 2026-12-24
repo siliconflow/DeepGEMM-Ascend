@@ -8,15 +8,28 @@
 
 namespace deep_gemm::experimental {
 
+static bool is_supported_wv_o_proj() {
+    constexpr uint32_t kNumGroups = 8, kWvOutputDim = 1024, kWvTileN = 256;
+    constexpr uint32_t kMinWvAICBlocks = kNumGroups * (kWvOutputDim / kWvTileN);
+    const uint32_t num_ai_cores = static_cast<uint32_t>(runtime->get_num_sms());
+    return num_ai_cores >= kMinWvAICBlocks and is_valid_950_ai_cores(num_ai_cores) and
+           runtime->get_num_vec_cores() >= static_cast<int>(kNumSubAIVsPerAIC * num_ai_cores);
+}
+
 static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
                            const std::pair<torch::Tensor, torch::Tensor>& wv_weight,
                            const std::pair<torch::Tensor, torch::Tensor>& o_weight,
                            const torch::Tensor& y) {
     // Validate device placement and problem dimensions
-    constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
+    constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024, kWvTileN = 256;
     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    constexpr uint32_t kMinWvAICBlocks = kNumGroups * (kWvOutputDim / kWvTileN);
+    const uint32_t num_ai_cores = static_cast<uint32_t>(runtime->get_num_sms());
+    DJ_HOST_ASSERT(num_ai_cores >= kMinWvAICBlocks and is_valid_950_ai_cores(num_ai_cores) and
+                   runtime->get_num_vec_cores() >= static_cast<int>(kNumSubAIVsPerAIC * num_ai_cores),
+                   "v41f_wv_o_proj requires valid >=32 AIC / >=64 AIV core topology, got {} AIC and {} AIV",
+                   num_ai_cores, runtime->get_num_vec_cores());
     DJ_HOST_ASSERT(x.first.size(0) > 0);
     const int64_t m = x.first.size(0);
     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
@@ -38,18 +51,21 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     DJ_HOST_ASSERT(o_weight.second.sizes() == at::IntArrayRef({kHidden, kMidSFK}) and
                    o_weight.second.strides() == at::IntArrayRef({1, kHidden}));
     DJ_HOST_ASSERT(y.sizes() == at::IntArrayRef({m, kHidden}));
-    DJ_HOST_ASSERT(reinterpret_cast<uintptr_t>(y.data_ptr()) % 32 == 0);
+    DJ_HOST_ASSERT((runtime->get_dry_run() and y.is_meta()) or reinterpret_cast<uintptr_t>(y.data_ptr()) % 32 == 0);
 
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+    // Lock production launch to kNumAIC=32 (BLOCK_N_O=160, 64B-aligned) until 9592 silicon verifies 36-AIC.
+    constexpr uint32_t kLaunchAIC = kMinWvAICBlocks;
+    const bool aiv_streams_wv = (block_m <= 128);
     const auto code = std::format(R"(
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}>);
+    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}, {}, {}>);
 }}
-)", block_m, m <= block_m);
+)", block_m, m <= block_m, kLaunchAIC, aiv_streams_wv);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_wv_o_proj", code);
         return;
@@ -57,7 +73,7 @@ static void __instantiate() {{
     const auto kernel = jit->compile("v41f_wv_o_proj", code);
     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
-    launch_replicated(kernel, {.num_blocks = kNumAICores}, WvOProjArgs{
+    launch_replicated(kernel, {.num_blocks = static_cast<int>(kLaunchAIC)}, WvOProjArgs{
         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
         .wv = wv_weight.first.data_ptr(), .wv_sf = wv_weight.second.data_ptr(),
         .o = o_weight.first.data_ptr(), .mid = mid.data_ptr(), .mid_sf = mid_sf.data_ptr(),

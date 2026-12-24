@@ -12,20 +12,23 @@ namespace deep_gemm {
 
 // Byte offsets for the persistent mapping, KV split plan, physical blocks and compact KV.
 struct PagedSparseMQALayout {
-    uint32_t num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_ai_cores;
+    uint32_t num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_ai_cores, num_vec_cores;
     bool is_fp4;
     uint64_t kv_splits_offset;
     uint64_t physical_blocks_offset, compact_offset;
     uint64_t size_bytes;
 
     PagedSparseMQALayout(uint32_t num_q_tokens, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv,
-                         uint32_t page_kv, uint32_t num_ai_cores, bool is_fp4):
+                         uint32_t page_kv, uint32_t num_ai_cores, uint32_t num_vec_cores, bool is_fp4):
         num_q_tokens(num_q_tokens), num_max_sparse_blocks(num_max_sparse_blocks), sparse_block_kv(sparse_block_kv),
-        page_kv(page_kv), num_ai_cores(num_ai_cores), is_fp4(is_fp4) {
+        page_kv(page_kv), num_ai_cores(num_ai_cores), num_vec_cores(num_vec_cores), is_fp4(is_fp4) {
         using namespace layout::paged_sparse_mqa_logits;
-        DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= 32);
+        DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= kMaxSupportedAICores);
+        DJ_HOST_ASSERT(num_vec_cores == kNumSubAIVsPerAIC * num_ai_cores,
+                       "PagedSparseMQALayout requires AIV == 2 * AIC, got {} AIC and {} AIV",
+                       num_ai_cores, num_vec_cores);
         DJ_HOST_ASSERT(num_max_sparse_blocks > 0 && num_max_sparse_blocks <= kMaxOutputTokens / sparse_block_kv);
-        const uint64_t num_ranges = 2 * num_ai_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
+        const uint64_t num_ranges = num_vec_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
         const uint64_t num_records = num_ranges * ceil_div<uint64_t>(num_q_tokens, num_ranges) *
             get_max_kv_splits_per_q_block(num_max_sparse_blocks, sparse_block_kv, get_split_kv(true, is_fp4)) + num_ai_cores * kNumBuckets;
         DJ_HOST_ASSERT(num_records <= std::numeric_limits<uint32_t>::max() / kSplitKVWords);
@@ -47,8 +50,8 @@ static void launch_paged_sparse_mqa_metadata(
     uint8_t* metadata, void* q_block_stats, void* range_costs, uint32_t block_table_stride
 ) {
     using namespace layout::paged_sparse_mqa_logits;
-    // Prepare and pack one balanced range per AI core in a single launch.
-    const uint32_t num_ranges = 2 * layout.num_ai_cores;
+    // Prepare and pack one balanced range per AIV sub-core in a single launch.
+    const uint32_t num_ranges = layout.num_vec_cores;
     const auto prepare_code = std::format(R"(
 #include <deep_gemm/paged_sparse_mqa_logits_metadata.hpp>
 using namespace deep_gemm::paged_sparse_mqa_logits_metadata;
@@ -61,6 +64,8 @@ static void __instantiate() {{
         jit->compile_without_load("paged_sparse_mqa_prepare", prepare_code);
         return;
     }
+    DJ_HOST_ASSERT(not runtime->is_compile_only(),
+                   "Cannot launch paged_sparse_mqa_prepare under compile-only topology specialization");
     const auto prepare = jit->compile("paged_sparse_mqa_prepare", prepare_code);
     jit->launch(prepare, {.num_blocks = num_ranges}, sparse_kv_block_indices, context_lens, indices, block_table,
                 metadata + layout.physical_blocks_offset, metadata, q_block_stats, range_costs,
@@ -87,6 +92,8 @@ static void __instantiate() {{
         jit->compile_without_load("paged_sparse_mqa_logits", code);
         return;
     }
+    DJ_HOST_ASSERT(not runtime->is_compile_only(),
+                   "Cannot launch paged_sparse_mqa_logits under compile-only topology specialization");
     const auto kernel = jit->compile("paged_sparse_mqa_logits", code);
     jit->launch(kernel, {.num_blocks = layout.num_ai_cores, .num_ubuf_bytes = kSparseUBBytes},
                 weights_stride, logits_stride, q, sf_q, raw_kv, metadata + layout.compact_offset, weights, logits,

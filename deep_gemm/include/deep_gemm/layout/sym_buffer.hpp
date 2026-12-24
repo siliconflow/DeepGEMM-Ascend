@@ -13,6 +13,7 @@ struct SymBuffer {
     int64_t base;
     uint32_t rank_idx;
     __gm__ int64_t* offsets;
+    __gm__ void* urma_channels = nullptr;  // nullptr => legacy UBMem combine path
 
 #if defined(__CCE__) || defined(__CLION_IDE__)
     // Map through the caller's UB copy of the peer offsets

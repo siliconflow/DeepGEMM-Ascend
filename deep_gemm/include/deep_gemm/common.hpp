@@ -64,11 +64,39 @@ __simt_callee__ __aicore__ constexpr auto align(T1 a, T2 b) -> decltype(a + b) {
 template <typename T1, typename T2>
 __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
 
-// Ascend 950DT core topology
+// Ascend 950 core topology invariants (each AIC pairs with 2 sub-AIVs across 2 locality domains)
+inline constexpr uint32_t kNumSubAIVsPerAIC = 2;
 inline constexpr uint32_t kNumAICores = 32;
-inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+inline constexpr uint32_t kNumAIVs = kNumSubAIVsPerAIC * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+inline constexpr uint32_t kMaxSupportedAICores = 64;
+inline constexpr uint32_t kMaxSupportedAIVs = kNumSubAIVsPerAIC * kMaxSupportedAICores;
+
+__aicore__ constexpr bool is_valid_950_core_topology(uint32_t num_ai_cores, uint32_t num_vec_cores) {
+    return num_ai_cores >= kNumLocalityDomains &&
+           num_ai_cores <= kMaxSupportedAICores &&
+           num_ai_cores % kNumLocalityDomains == 0 &&
+           num_vec_cores == kNumSubAIVsPerAIC * num_ai_cores;
+}
+
+__aicore__ constexpr bool is_valid_950_ai_cores(uint32_t num_ai_cores) {
+    return is_valid_950_core_topology(num_ai_cores, kNumSubAIVsPerAIC * num_ai_cores);
+}
+
+__aicore__ constexpr bool is_supported_950dt_ai_cores(uint32_t num_ai_cores) {
+    return is_valid_950_ai_cores(num_ai_cores);
+}
+
+template <uint32_t kCores = kNumAICores>
+struct CoreTopology {
+    static_assert(is_valid_950_ai_cores(kCores),
+                  "Ascend 950 core topology requires an even AIC count in [2, kMaxSupportedAICores]");
+    static constexpr uint32_t kNumAIC = kCores;
+    static constexpr uint32_t kNumAIV = kNumSubAIVsPerAIC * kCores;
+    static constexpr uint32_t kNumDomains = kNumLocalityDomains;
+    static constexpr uint32_t kNumAICPerDomain = kCores / kNumLocalityDomains;
+};
 
 inline constexpr uint32_t L1SizeBytes = 512 * 1024;   // L1 per core
 inline constexpr uint32_t L0ASizeBytes = 64 * 1024;   // L0A

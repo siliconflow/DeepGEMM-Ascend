@@ -19,14 +19,71 @@ constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
 constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
 constexpr uint32_t kNumKSplits = 8;
 
-// Split-K partitions
-static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
-constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
-constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
+// Split-K partitions (default 32-core constants preserved for backward compatibility)
+constexpr __aicore__ uint32_t gcd_u32(uint32_t a, uint32_t b) {
+    while (b != 0) {
+        const uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
 
-// Fixed Prenorm L0C residency budget per AIC, independent of the M block size
+constexpr __aicore__ uint32_t get_num_k_splits(uint32_t num_ai_cores) {
+    return num_ai_cores % 8 == 0 ? 8 : (num_ai_cores % 4 == 0 ? 4 : 2);
+}
+
+constexpr __aicore__ uint32_t get_num_ai_cores_per_split(uint32_t num_ai_cores, uint32_t num_k_splits = 0) {
+    const uint32_t splits = num_k_splits > 0 ? num_k_splits : get_num_k_splits(num_ai_cores);
+    return num_ai_cores / splits;
+}
+
+constexpr __aicore__ uint32_t get_num_aiv_cores(uint32_t num_ai_cores) {
+    return num_ai_cores * kNumSubAIVs;
+}
+
+static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
+constexpr uint32_t kNumAIVCores = get_num_aiv_cores(kNumAICores);
+constexpr uint32_t kNumAICoresPerSplit = get_num_ai_cores_per_split(kNumAICores);
+
+// Fixed Prenorm L0C residency budget per AIC on 32-core; generalized chunk stages for arbitrary Split-K
 constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
-constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
+
+constexpr __aicore__ uint32_t get_prenorm_l0c_stages(
+    uint32_t num_ai_cores, uint32_t num_k_splits, uint32_t main_block_m, uint32_t epilogue_block_m,
+    uint32_t min_required_tokens = 0) {
+    if (num_ai_cores == kNumAICores && num_k_splits == kNumKSplits) {
+        return (kNumPrenormL0CBytes / (BLOCK_N * sizeof(float))) / main_block_m;
+    }
+    const uint32_t step_stages = (2u * num_k_splits * epilogue_block_m) /
+                                 gcd_u32(main_block_m, 2u * num_k_splits * epilogue_block_m);
+    const uint32_t max_l1_stages = (main_block_m == 32) ? 8u : 24u;
+    if (step_stages == 0 || step_stages > max_l1_stages) {
+        return 0;
+    }
+    const uint32_t target_stages = 256u / main_block_m;
+    uint32_t stages = (step_stages >= target_stages) ? step_stages : ((target_stages / step_stages) * step_stages);
+    const uint32_t cores_per_split = num_ai_cores / num_k_splits;
+    while (min_required_tokens > stages * cores_per_split * main_block_m &&
+           stages + step_stages <= max_l1_stages) {
+        stages += step_stages;
+    }
+    return stages;
+}
+
+constexpr __aicore__ uint32_t get_num_tokens_per_chunk(uint32_t num_ai_cores) {
+    return kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * get_num_ai_cores_per_split(num_ai_cores);
+}
+
+constexpr __aicore__ uint32_t get_num_tokens_per_chunk_for_splits(
+    uint32_t num_ai_cores, uint32_t num_k_splits, uint32_t main_block_m, uint32_t epilogue_block_m,
+    uint32_t min_required_tokens = 0) {
+    const uint32_t stages = get_prenorm_l0c_stages(
+        num_ai_cores, num_k_splits, main_block_m, epilogue_block_m, min_required_tokens);
+    return stages * (num_ai_cores / num_k_splits) * main_block_m;
+}
+
+constexpr uint32_t kNumTokensPerChunk = get_num_tokens_per_chunk(kNumAICores);
 
 // Host/device argument packs for the Mix and Norm/Quant consumers
 struct MixArgs {
@@ -62,6 +119,8 @@ struct NormArgs {
     // SF packs two UE8M0 scales per uint16_t; stride is the non-contiguous dimension's stride in elements
     gm_ptr<uint16_t> y_sf;
     uint32_t y_sf_stride;
+    gm_ptr<uint8_t> y_fp4;
+    gm_ptr<uint16_t> y_fp4_sf;
 };
 
 struct KernelArgs {
@@ -87,31 +146,37 @@ struct WorkspaceBuffer {
 
 constexpr uint32_t kWorkspaceBlockM = 64;
 
+// Preserve default 32-core workspace quantum (64); use main BLOCK_M on other core topologies.
+constexpr __aicore__ uint32_t get_workspace_block_m(uint32_t num_ai_cores, uint32_t main_block_m) {
+    return num_ai_cores == kNumAICores ? kWorkspaceBlockM : main_block_m;
+}
+
 // Prenorm/HC workspace M order is [M block, K split, row within block]
-template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint64_t get_workspace_m_idx(uint32_t m_idx, uint32_t k_split_idx = 0) {
-    static_assert(BLOCK_M > 0 && kWorkspaceBlockM % BLOCK_M == 0);
-    return (uint64_t(m_idx / kWorkspaceBlockM) * kNumKSplits + k_split_idx) * kWorkspaceBlockM + m_idx % kWorkspaceBlockM;
+    static_assert(BLOCK_M > 0 && kWSBlockM > 0 && kWSBlockM % BLOCK_M == 0);
+    return (uint64_t(m_idx / kWSBlockM) * kNumKSplits + k_split_idx) * kWSBlockM + m_idx % kWSBlockM;
 }
 
-template <uint32_t SHAPE_N>
+template <uint32_t SHAPE_N, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_prenorm_split_stride_bytes() {
-    return kWorkspaceBlockM * SHAPE_N * sizeof(float);
+    return kWSBlockM * SHAPE_N * sizeof(float);
 }
 
+template <uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_split_stride_bytes() {
-    return kWorkspaceBlockM * sizeof(float);
+    return kWSBlockM * sizeof(float);
 }
 
-template <uint32_t kNumKSplits, uint32_t M_STRIDE>
+template <uint32_t kNumKSplits, uint32_t M_STRIDE, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
-    static_assert(M_STRIDE % kWorkspaceBlockM == 0);
+    static_assert(kWSBlockM > 0 && M_STRIDE % kWSBlockM == 0);
     return M_STRIDE * kNumKSplits * sizeof(float);
 }
 
-// Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
+// Prenorm [ceil(M/kWSBlockM), splits, kWSBlockM, N], then HC [ceil(M/kWSBlockM), splits, kWSBlockM]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
-template <uint32_t SHAPE_N, uint32_t kNumKSplits>
+template <uint32_t SHAPE_N, uint32_t kNumKSplits, uint32_t kWSBlockM = kWorkspaceBlockM>
 struct MegaHCWorkspaceLayout {
     const uint64_t num_rows;
     const WorkspaceBuffer prenorm{0, num_rows * SHAPE_N};
@@ -120,7 +185,17 @@ struct MegaHCWorkspaceLayout {
     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
 
     constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
+        : num_rows(((uint64_t(shape_m) + kWSBlockM - 1) / kWSBlockM) * kNumKSplits * kWSBlockM) {}
 };
+
+constexpr __aicore__ uint64_t get_mega_hc_workspace_bytes(
+    uint32_t shape_m, uint32_t num_ai_cores, uint32_t main_block_m, uint32_t num_k_splits = 0) {
+    const uint32_t splits = num_k_splits > 0 ? num_k_splits : get_num_k_splits(num_ai_cores);
+    if (num_ai_cores == kNumAICores && splits == kNumKSplits)
+        return MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits, kWorkspaceBlockM>(shape_m).num_bytes;
+    const uint32_t ws_bm = get_workspace_block_m(num_ai_cores, main_block_m);
+    const uint64_t num_rows = ((uint64_t(shape_m) + ws_bm - 1) / ws_bm) * splits * ws_bm;
+    return num_rows * (kNumHCOutputs + 2) * sizeof(float);
+}
 
 } // namespace deep_gemm::layout::mega_mhc
