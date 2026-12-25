@@ -26,6 +26,13 @@ from . import _C
 from ._C import (
     set_num_sms,
     get_num_sms,
+    get_num_vec_cores,
+    get_core_topology,
+    set_compile_only_num_sms,
+    get_compile_only_num_sms,
+    is_supported_950dt_num_sms,
+    is_supported_mhc_config,
+    compile_mega_moe_for_topology,
     set_npu_arch,
     get_npu_arch,
     set_mk_alignment_for_contiguous_layout,
@@ -112,7 +119,7 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
     metadata = _C._get_paged_sparse_mqa_logits_metadata(
         context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv)
     config = (sparse_kv_block_indices.shape[0], sparse_kv_block_indices.shape[1],
-              sparse_block_kv, page_kv, get_num_sms(), qk_dtype)
+              sparse_block_kv, page_kv, get_num_sms(), get_num_vec_cores(), qk_dtype)
     metadata._paged_sparse_mqa_state = (config, True)
     return metadata
 
@@ -129,7 +136,7 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
         raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
     config, is_first = state
     expected = (q[0].shape[0], num_max_sparse_blocks, sparse_block_kv,
-                kv_cache.shape[1], get_num_sms(), q[0].dtype)
+                kv_cache.shape[1], get_num_sms(), get_num_vec_cores(), q[0].dtype)
     if config != expected:
         raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
     dry_run = _C.get_dry_run()

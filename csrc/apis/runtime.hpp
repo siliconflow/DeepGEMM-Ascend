@@ -14,6 +14,14 @@ static void register_apis(py::module_& m) {
         return runtime->get_num_sms();
     });
 
+    m.def("get_num_vec_cores", []() -> int {
+        return runtime->get_num_vec_cores();
+    });
+
+    m.def("get_core_topology", []() -> std::pair<int, int> {
+        return runtime->get_core_topology();
+    });
+
     m.def("set_num_sms", [](const int& n) -> void {
         runtime->set_num_sms(n);
     });
@@ -53,6 +61,18 @@ static void register_apis(py::module_& m) {
         return runtime->get_dry_run();
     });
 
+    m.def("set_compile_only_num_sms", [](const int& n) -> void {
+        runtime->set_compile_only_num_sms(n);
+    }, py::arg("n"));
+
+    m.def("get_compile_only_num_sms", []() -> int {
+        return runtime->get_compile_only_num_sms();
+    });
+
+    m.def("is_supported_950dt_num_sms", [](const int& n) -> bool {
+        return n > 0 && is_supported_950dt_ai_cores(static_cast<uint32_t>(n));
+    }, py::arg("n"));
+
     m.def("use_deterministic_algorithms", [](const bool enabled) -> void {
         runtime->use_deterministic_algorithms(enabled);
     }, py::arg("enabled"));
@@ -74,6 +94,8 @@ static void __instantiate() {{
             jit->compile_without_load(name, code);
             return;
         }
+        DJ_HOST_ASSERT(not runtime->is_compile_only(),
+                       "Cannot launch a kernel under compile-only topology specialization");
         const auto kernel = jit->compile(name, code);
         jit->launch(kernel, {.num_blocks = runtime->get_num_sms()}, sleep_cycles);
     }, py::arg("sleep_cycles"), py::kw_only(), py::arg("marker") = 0);

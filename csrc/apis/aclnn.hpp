@@ -287,9 +287,15 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
-    ));
+    auto call_gemm_syrk_ws = [&](auto fn) {
+        if constexpr (std::is_invocable_v<decltype(fn), const aclTensor*, aclTensor*, const aclScalar*,
+                                          const aclScalar*, bool, const char*, int8_t, uint64_t*, aclOpExecutor**>) {
+            return fn(t_a, t_d, nullptr, zero, false, "full", static_cast<int8_t>(0), &ws_size, &executor);
+        } else {
+            return fn(t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor);
+        }
+    };
+    DJ_ACL_CHECK(call_gemm_syrk_ws(&aclnnGemmSyrkGetWorkspaceSize));
 
     void* ws_ptr = nullptr;
     torch::Tensor ws_tensor;

@@ -7,6 +7,11 @@
 
 namespace deep_gemm::experimental {
 
+static bool is_supported_qkv_lora() {
+    return runtime->get_num_sms() >= static_cast<int>(kNumAICores) and
+           runtime->get_num_vec_cores() >= static_cast<int>(kNumAIVs);
+}
+
 static void v41f_qkv_lora(
     const std::pair<torch::Tensor, torch::Tensor>& x,
     const std::pair<torch::Tensor, torch::Tensor>& qkv_weight,
@@ -18,7 +23,10 @@ static void v41f_qkv_lora(
     // Validate device placement and problem dimensions
     constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
     constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= static_cast<int>(kNumAICores) and
+                   runtime->get_num_vec_cores() >= static_cast<int>(kNumAIVs),
+                   "v41f_qkv_lora requires at least {} AIC and {} AIV cores, got {} AIC and {} AIV",
+                   kNumAICores, kNumAIVs, runtime->get_num_sms(), runtime->get_num_vec_cores());
     const int64_t m = x.first.size(0), n = q_b_weight.first.size(0);
     DJ_HOST_ASSERT(m > 0 and m < 65536);
     DJ_HOST_ASSERT(n == 32768 or n == 36864);
@@ -43,7 +51,7 @@ static void v41f_qkv_lora(
         DJ_HOST_ASSERT(t.scalar_type() == at::kInt and t.is_contiguous() and t.sizes() == at::IntArrayRef({m}));
     DJ_HOST_ASSERT(q_norm_weight.sizes() == at::IntArrayRef({kQLoraDim}));
     DJ_HOST_ASSERT(kv_norm_weight.sizes() == at::IntArrayRef({kKVLatentDim}));
-    DJ_HOST_ASSERT(reinterpret_cast<uintptr_t>(q.data_ptr()) % 32 == 0);
+    DJ_HOST_ASSERT((runtime->get_dry_run() and q.is_meta()) or reinterpret_cast<uintptr_t>(q.data_ptr()) % 32 == 0);
 
     // Validate RoPE tables and KV cache layout
     DJ_HOST_ASSERT(cos_sin.dim() == 2 and cos_sin.size(0) > 0 and cos_sin.size(1) == kRopeDim);

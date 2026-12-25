@@ -27,7 +27,12 @@ namespace py = pybind11;
 
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
+                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
+                                       uint32_t num_ai_cores = kNumAICores,
+                                       uint32_t num_vec_cores = kNumAIVs) {
+    DJ_HOST_ASSERT(is_valid_950_core_topology(num_ai_cores, num_vec_cores),
+                   "MegaMoE requires aligned Ascend 950 AIC/AIV topology (AIV == 2 * AIC), got {} AIC and {} AIV",
+                   num_ai_cores, num_vec_cores);
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
@@ -40,7 +45,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden}};
+                              num_topk, hidden, intermediate_hidden, num_ai_cores}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -48,8 +53,11 @@ struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
+    uint32_t num_ai_cores = 0;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
+        DJ_HOST_ASSERT(not runtime->is_compile_only(),
+                       "Cannot allocate HCCL SymmBuffer under compile-only topology specialization");
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
         auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
@@ -65,6 +73,13 @@ struct SymmBuffer {
     }
 
     layout::Workspace get_workspace(layout::Config config) {
+        if (num_ai_cores == 0) {
+            num_ai_cores = config.num_ai_cores;
+        } else {
+            DJ_HOST_ASSERT(num_ai_cores == config.num_ai_cores,
+                           "SymmBuffer topology mismatch: registered for {} AI cores, requested {} AI cores",
+                           num_ai_cores, config.num_ai_cores);
+        }
         const layout::Workspace workspace{config, num_max_progress_blocks};
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
@@ -90,7 +105,9 @@ static auto get_symm_buffer_size_for_mega_moe(
     const std::string& activation, uint32_t num_shared_experts = 0) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts);
+                                         hidden, intermediate_hidden, num_shared_experts,
+                                         static_cast<uint32_t>(runtime->get_num_sms()),
+                                         static_cast<uint32_t>(runtime->get_num_vec_cores()));
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
         const auto workspace = handle.get_workspace(config);
         const auto& buffer = handle.buffer;
@@ -158,7 +175,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<float>& shared_experts_activation_clamp_opt
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -167,18 +185,23 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+    const uint32_t num_ai_cores = static_cast<uint32_t>(runtime->get_num_sms());
+    const uint32_t num_vec_cores = static_cast<uint32_t>(runtime->get_num_vec_cores());
+    DJ_HOST_ASSERT(is_valid_950_core_topology(num_ai_cores, num_vec_cores),
+                   "MegaMoE requires aligned Ascend 950 AIC/AIV topology (AIV == 2 * AIC), got {} AIC and {} AIV",
+                   num_ai_cores, num_vec_cores);
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts).config);
+                                                              hidden, intermediate_hidden, num_shared_experts,
+                                                              num_ai_cores, num_vec_cores).config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
-    DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
+    DJ_HOST_ASSERT(rank_idx >= 0 and static_cast<uint32_t>(rank_idx) < num_ranks);
     DJ_HOST_ASSERT(sym_buffer.dim() == 1 and sym_buffer.scalar_type() == torch::kInt8 and sym_buffer.is_contiguous());
     DJ_HOST_ASSERT(sym_buffer.nbytes() >= workspace.num_aligned_bytes);
     DJ_HOST_ASSERT(sym_buffer.device() == y.device());
@@ -216,6 +239,10 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
+    // Missing shared clamp keeps the old single-clamp behavior for existing callers.
+    const auto shared_experts_activation_clamp = shared_experts_activation_clamp_opt.has_value() ?
+        shared_experts_activation_clamp_opt.value() : activation_clamp;
+    DJ_HOST_ASSERT(shared_experts_activation_clamp >= 0);
     launch_mega_moe({
         .workspace = workspace,
         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
@@ -225,10 +252,38 @@ static void fp8_fp4_mega_moe(
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .shared_experts_activation_clamp = static_cast<float>(c10::BFloat16(shared_experts_activation_clamp)),
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
     });
+}
+
+// Compile-only AOT specialization entry point for MegaMoE (never loads or launches).
+static void compile_mega_moe_for_topology(
+    uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+    uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
+    uint32_t num_ai_cores, bool low_latency, bool is_fp32_output, bool has_rms_norm) {
+    DJ_HOST_ASSERT(runtime->get_dry_run(),
+                   "compile_mega_moe_for_topology requires dry-run mode and cannot launch");
+    const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                         hidden, intermediate_hidden, num_shared_experts,
+                                         num_ai_cores, kNumSubAIVsPerAIC * num_ai_cores);
+    const auto& config = workspace.config;
+    const auto code = std::format(R"(
+#include <deep_gemm/mega_moe.hpp>
+
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+}}
+
+)",
+        config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+        config.num_topk, config.hidden, config.intermediate_hidden,
+        low_latency, workspace.num_max_progress_blocks,
+        is_fp32_output ? "float" : "bfloat16_t",
+        has_rms_norm, config.num_ai_cores);
+    jit->compile_without_load("mega_moe", code);
 }
 
 static void register_apis(py::module_& m) {
@@ -237,11 +292,17 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
-        .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+        .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs)
+        .def_readonly("num_ai_cores", &SymmBuffer::num_ai_cores);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0);
+    m.def("compile_mega_moe_for_topology", &compile_mega_moe_for_topology,
+          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
+          py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("num_shared_experts"),
+          py::arg("num_ai_cores"), py::arg("low_latency") = false,
+          py::arg("is_fp32_output") = false, py::arg("has_rms_norm") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -250,7 +311,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("shared_experts_activation_clamp_opt") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
