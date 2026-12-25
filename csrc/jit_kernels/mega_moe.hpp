@@ -17,6 +17,7 @@ struct MegaMoEArgs {
     mega_moe::layout::Weights weights;
     uint32_t num_tokens;
     float activation_clamp;
+    float shared_experts_activation_clamp;
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
@@ -63,7 +64,7 @@ static void __instantiate() {{
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = static_cast<int>(config.num_ai_cores)},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+                args.shared_experts_activation_clamp, args.sym_buffer, args.rms_weight, args.rms_eps);
 }
 
 } // namespace deep_gemm

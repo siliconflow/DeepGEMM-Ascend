@@ -175,7 +175,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<float>& shared_experts_activation_clamp_opt
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -238,6 +239,10 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
+    // Missing shared clamp keeps the old single-clamp behavior for existing callers.
+    const auto shared_experts_activation_clamp = shared_experts_activation_clamp_opt.has_value() ?
+        shared_experts_activation_clamp_opt.value() : activation_clamp;
+    DJ_HOST_ASSERT(shared_experts_activation_clamp >= 0);
     launch_mega_moe({
         .workspace = workspace,
         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
@@ -247,6 +252,7 @@ static void fp8_fp4_mega_moe(
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .shared_experts_activation_clamp = static_cast<float>(c10::BFloat16(shared_experts_activation_clamp)),
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
@@ -305,7 +311,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("shared_experts_activation_clamp_opt") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
